@@ -919,6 +919,47 @@ def _write_hotspot_state(data: dict) -> None:
     HOTSPOT_STATE_FILE.write_text(json.dumps(data))
 
 
+HOTSPOT_PROFILE = "phone-dock-hotspot"
+
+
+def _scan_security(dev: str, ssid: str) -> str | None:
+    """Security of a visible network ('' if open), or None if it is not in range."""
+    _nmcli("device", "wifi", "rescan", "ifname", dev, "ssid", ssid, timeout=5)
+    time.sleep(2)
+    out = _nmcli("-t", "-e", "no", "-f", "SECURITY,SSID", "device", "wifi", "list", "ifname", dev, "--rescan", "no").stdout
+    for line in out.splitlines():
+        sec, _, name = line.partition(":")
+        if name == ssid:
+            return sec.strip()
+    return None
+
+
+def _join_wifi(dev: str, ssid: str, pw: str) -> tuple[bool, str]:
+    """Join with our own profile. 'nmcli device wifi connect' can fail before trying on WPA3 networks."""
+    sec = None
+    for _ in range(8):
+        sec = _scan_security(dev, ssid)
+        if sec is not None:
+            break
+    if sec is None:
+        return False, "it did not show up in a Wi-Fi scan"
+    _nmcli("connection", "delete", "id", HOTSPOT_PROFILE)
+    args = ["connection", "add", "type", "wifi", "con-name", HOTSPOT_PROFILE, "ifname", dev, "ssid", ssid,
+            "connection.autoconnect", "no"]
+    if pw:
+        wpa3_only = "WPA3" in sec and "WPA2" not in sec
+        args += ["wifi-sec.key-mgmt", "sae" if wpa3_only else "wpa-psk", "wifi-sec.psk", pw]
+    r = _nmcli(*args)
+    if r.returncode:
+        return False, r.stderr.strip()[:120]
+    for _ in range(3):
+        r = _nmcli("--wait", "20", "connection", "up", "id", HOTSPOT_PROFILE)
+        if r.returncode == 0:
+            return True, ""
+        time.sleep(1)
+    return False, (r.stderr.strip().splitlines() or ["no reason given"])[0][:120]
+
+
 def hotspot_enable() -> tuple[bool, str]:
     """Turn on the phone's own hotspot and move this computer's Wi-Fi onto it."""
     serial = load_config().get("adb_serial", "192.168.44.1:5555")
@@ -938,17 +979,10 @@ def hotspot_enable() -> tuple[bool, str]:
     # Record it now, so "off" can always undo a half-finished switch.
     state = {"active": True, "serial": "", "prev_wifi": prev, "ssid": ssid}
     _write_hotspot_state(state)
-    joined = False
-    for _ in range(5):
-        time.sleep(2)
-        _nmcli("device", "wifi", "rescan", "ifname", dev, timeout=5)
-        cmd = ["--wait", "20", "device", "wifi", "connect", ssid, "ifname", dev]
-        if _nmcli(*cmd, *(["password", pw] if pw else [])).returncode == 0:
-            joined = True
-            break
+    joined, why = _join_wifi(dev, ssid, pw)
     if not joined:
         hotspot_disable()
-        return False, f"The hotspot started but this computer could not join it. Restored {prev or 'Wi-Fi'}."
+        return False, f"The hotspot started but this computer could not join it ({why}). Restored {prev or 'Wi-Fi'}."
     gw = _nmcli("-g", "IP4.GATEWAY", "device", "show", dev).stdout.strip()
     if gw:
         subprocess.run(["adb", "connect", f"{gw}:5555"], capture_output=True, timeout=8)
