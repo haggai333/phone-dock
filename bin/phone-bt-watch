@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Watch for the phone over Bluetooth and bring up PAN + ADB automatically.
-MAC="B0:C2:C7:D7:B5:27"
-PHONE_IP="192.168.44.1"
-LOG="/tmp/opencode/phone-bt-watch.log"
+CONF="${XDG_CONFIG_HOME:-$HOME/.config}/phone-car/link.conf"
+[ -r "$CONF" ] && . "$CONF"
+: "${MAC:?Set MAC in $CONF}"
+PHONE_IP="${PHONE_IP:-192.168.44.1}"
+LOG="${XDG_RUNTIME_DIR:-/tmp}/phone-bt-watch.log"
 WAS_UP=0
 TICK=0
 LAST_STATUS=""

@@ -1,5 +1,5 @@
 [Unit]
-Description=CarPlay Phone Incoming Call Watcher
+Description=Phone Dock calls and notifications
 After=graphical-session.target bluetooth.target
 
 [Service]

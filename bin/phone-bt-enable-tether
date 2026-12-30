@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # If the phone is reachable over USB ADB and unlocked, turn on
 # Settings > Hotspot & tethering > Bluetooth tethering via UI automation.
-USB_SERIAL="ZY22K6DN3F"
+CONF="${XDG_CONFIG_HOME:-$HOME/.config}/phone-car/link.conf"
+[ -r "$CONF" ] && . "$CONF"
+USB_SERIAL="${USB_SERIAL:-none}"
 A=(adb -s "$USB_SERIAL")
 UI_XML="/sdcard/ui_phone_teth.xml"
 log() { echo "[$(date +%H:%M:%S)] $*"; }

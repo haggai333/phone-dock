@@ -1,4 +1,4 @@
-"""Reusable CarPlay-inspired PyQt6 widgets."""
+"""Reusable Phone Dock-inspired PyQt6 widgets."""
 from __future__ import annotations
 
 from PyQt6.QtCore import Qt, pyqtSignal
@@ -37,7 +37,7 @@ def make_icon_badge(glyph: str, bg: str, size: int = 54, font_px: int = 24) -> Q
 
 
 class CarTile(QPushButton):
-    """Big rounded CarPlay app tile with colored squircle icon badge."""
+    """Big rounded Phone Dock app tile with colored squircle icon badge."""
 
     def __init__(
         self,
@@ -79,7 +79,7 @@ class CarTile(QPushButton):
 
 
 class NowPlayingCard(QFrame):
-    """Compact CarPlay Now Playing widget (AVRCP controls + metadata)."""
+    """Compact Phone Dock Now Playing widget (AVRCP controls + metadata)."""
 
     action = pyqtSignal(str)
 
@@ -180,7 +180,7 @@ class NowPlayingCard(QFrame):
 
 
 class DialPadWidget(QWidget):
-    """Tactile CarPlay phone keypad."""
+    """Tactile Phone Dock phone keypad."""
 
     key_pressed = pyqtSignal(str)
 

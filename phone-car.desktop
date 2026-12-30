@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
-Name=CarPlay Phone Dashboard
-Comment=Bluetooth CarPlay-style dashboard for calls, contacts, messages, and media
-Exec=/home/haggai/.local/bin/phone-car open home
+Name=Phone Dock
+Comment=Your phone on your desktop: calls, contacts, messages, and media
+Exec=phone-car open home
 Icon=phone
 Terminal=false
 Categories=Utility;Network;Telephony;

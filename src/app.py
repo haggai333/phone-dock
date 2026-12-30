@@ -1,4 +1,4 @@
-"""CarPlay-style Bluetooth Phone Dashboard & Bar Quick-Dock (PyQt6)."""
+"""Phone Dock-style Bluetooth Phone Dashboard & Bar Quick-Dock (PyQt6)."""
 from __future__ import annotations
 
 import datetime as dt
@@ -33,11 +33,12 @@ from PyQt6.QtWidgets import (
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import backend
+import notifications
 from theme import Palette, build_stylesheet, get_palette
 from widgets import CarTile, DialPadWidget, NowPlayingCard
 
 
-TAB_NAMES = ["home", "dialer", "contacts", "recents", "messages", "media", "device"]
+TAB_NAMES = ["home", "dialer", "contacts", "recents", "messages", "alerts", "media", "device"]
 
 
 class Worker(QThread):
@@ -93,7 +94,7 @@ class DashboardWindow(QMainWindow):
     def __init__(self, initial_tab: str = "home") -> None:
         super().__init__()
         self.palette = get_palette()
-        self.setWindowTitle("CarPlay Phone Dashboard")
+        self.setWindowTitle("Phone Dock")
         self.resize(980, 620)
         self.setMinimumSize(820, 520)
 
@@ -107,6 +108,7 @@ class DashboardWindow(QMainWindow):
         self._syncing_msgs = False
         self._polling_state = False
         self._last_paired_sig: tuple = ()
+        self._mtimes: dict = {}
         self._nav_buttons: dict[str, QPushButton] = {}
 
         root = QWidget()
@@ -126,6 +128,7 @@ class DashboardWindow(QMainWindow):
         self._build_contacts_page()
         self._build_recents_page()
         self._build_messages_page()
+        self._build_alerts_page()
         self._build_media_page()
         self._build_device_page()
 
@@ -141,7 +144,7 @@ class DashboardWindow(QMainWindow):
         self._render_messages()
         self._render_home_peeks()
 
-        # Live clock tick every 1s (instant, local); BlueZ/ADB state polled in background thread
+        # Live clock tick every 1s (instant, local); Phone state polled in background thread
         self._clock_timer = QTimer(self)
         self._clock_timer.timeout.connect(self._tick_clock)
         self._clock_timer.start(1000)
@@ -182,8 +185,9 @@ class DashboardWindow(QMainWindow):
             ("contacts", "󰀄", "Contacts"),
             ("recents", "󰋚", "Recents"),
             ("messages", "󰍡", "Messages"),
+            ("alerts", "󰂚", "Notifications"),
             ("media", "󰎈", "Media"),
-            ("device", "󰒓", "Bluetooth & Device"),
+            ("device", "󰒓", "Settings"),
         ]
         for key, glyph, tip in items:
             btn = QPushButton(glyph)
@@ -200,7 +204,7 @@ class DashboardWindow(QMainWindow):
         home_grid = QPushButton("󰀻")
         home_grid.setObjectName("navBtn")
         home_grid.setFixedHeight(44)
-        home_grid.setToolTip("CarPlay Home Grid")
+        home_grid.setToolTip("Phone Dock Home Grid")
         home_grid.setCursor(Qt.CursorShape.PointingHandCursor)
         home_grid.clicked.connect(lambda: self.switch_tab("home"))
         lay.addWidget(home_grid)
@@ -221,7 +225,7 @@ class DashboardWindow(QMainWindow):
         left.setSpacing(2)
         self.home_phone_title = QLabel("No phone connected")
         self.home_phone_title.setStyleSheet("font-size: 24px; font-weight: 700;")
-        self.home_sub = QLabel("Connect your phone over Bluetooth to activate CarPlay mode")
+        self.home_sub = QLabel("Connect your phone over Bluetooth")
         self.home_sub.setObjectName("muted")
         left.addWidget(self.home_phone_title)
         left.addWidget(self.home_sub)
@@ -232,7 +236,7 @@ class DashboardWindow(QMainWindow):
         hdr.addWidget(self.home_clock)
         lay.addLayout(hdr)
 
-        # Top row: CarPlay big tile grid + Now Playing card
+        # Top row: Phone Dock big tile grid + Now Playing card
         top_split = QHBoxLayout()
         top_split.setSpacing(16)
 
@@ -240,11 +244,11 @@ class DashboardWindow(QMainWindow):
         grid.setSpacing(12)
         tiles = [
             ("󰏲", "Phone", "Dialpad", self.palette.accent_green, lambda: self.switch_tab("dialer")),
-            ("󰍡", "Messages", "SMS via MAP", self.palette.accent_green, lambda: self.switch_tab("messages")),
-            ("󰀄", "Contacts", "Sync PBAP", "#5856d6", lambda: self.switch_tab("contacts")),
+            ("󰍡", "Messages", "Texts", self.palette.accent_green, lambda: self.switch_tab("messages")),
+            ("󰀄", "Contacts", "Address book", "#5856d6", lambda: self.switch_tab("contacts")),
             ("󰋚", "Recents", "Call log", self.palette.accent_orange, lambda: self.switch_tab("recents")),
-            ("󰎈", "Media", "AVRCP", "#ff375f", lambda: self.switch_tab("media")),
-            ("󰍹", "Mirror", "scrcpy", self.palette.accent_teal, self._launch_scrcpy),
+            ("󰎈", "Media", "Music", "#ff375f", lambda: self.switch_tab("media")),
+            ("󰍹", "Mirror", "Phone screen", self.palette.accent_teal, self._launch_scrcpy),
         ]
         for idx, (glyph, title, sub, color, cb) in enumerate(tiles):
             tile = CarTile(glyph, title, sub, color, badge_size=50)
@@ -280,6 +284,7 @@ class DashboardWindow(QMainWindow):
         self.home_calls_peek = QLabel("No call history synced yet.")
         self.home_calls_peek.setStyleSheet("font-size: 12px; color: #c9d1e0; line-height: 1.5;")
         self.home_calls_peek.setWordWrap(True)
+        self.home_calls_peek.setAlignment(Qt.AlignmentFlag.AlignTop)
         pl.addWidget(self.home_calls_peek)
         right_col.addWidget(peek_card, stretch=1)
 
@@ -306,7 +311,7 @@ class DashboardWindow(QMainWindow):
         lay.setSpacing(12)
 
         hdr = QHBoxLayout()
-        t = QLabel("Phone Dialer")
+        t = QLabel("Phone")
         t.setObjectName("sectionTitle")
         hdr.addWidget(t)
         hdr.addStretch(1)
@@ -347,7 +352,7 @@ class DashboardWindow(QMainWindow):
         call_row = QHBoxLayout()
         call_row.setSpacing(14)
         call_row.addStretch(1)
-        ans_btn = QPushButton("󰏲 Answer")
+        ans_btn = QPushButton("󰏲  Answer")
         ans_btn.setObjectName("actionBtn")
         ans_btn.setFixedHeight(48)
         ans_btn.clicked.connect(self._on_answer)
@@ -356,7 +361,7 @@ class DashboardWindow(QMainWindow):
         call_btn.setFixedSize(78, 60)
         call_btn.setToolTip("Call")
         call_btn.clicked.connect(lambda: self._on_call(self.dial_input.text()))
-        end_btn = QPushButton("󰏱")
+        end_btn = QPushButton("󰏵")
         end_btn.setObjectName("hangupBtn")
         end_btn.setFixedSize(78, 60)
         end_btn.setToolTip("Hang Up")
@@ -373,13 +378,13 @@ class DashboardWindow(QMainWindow):
         ql = QVBoxLayout(quick_card)
         ql.setContentsMargins(18, 16, 18, 16)
         ql.setSpacing(10)
-        qt = QLabel("Quick Dial (from Recents)")
+        qt = QLabel("Recent")
         qt.setObjectName("cardTitle")
         ql.addWidget(qt)
         self.dial_recents = QListWidget()
         self.dial_recents.itemDoubleClicked.connect(self._dial_from_item)
         ql.addWidget(self.dial_recents, stretch=1)
-        hint = QLabel("Double-click any entry to fill/call.")
+        hint = QLabel("Double-click to fill in the number.")
         hint.setObjectName("muted")
         ql.addWidget(hint)
         center.addWidget(quick_card, stretch=1)
@@ -396,11 +401,11 @@ class DashboardWindow(QMainWindow):
         lay.setSpacing(12)
 
         hdr = QHBoxLayout()
-        t = QLabel("Contacts (Bluetooth PBAP)")
+        t = QLabel("Contacts")
         t.setObjectName("sectionTitle")
         hdr.addWidget(t)
         hdr.addStretch(1)
-        sync_btn = QPushButton("󰑐 Sync Contacts")
+        sync_btn = QPushButton("󰑐  Sync Contacts")
         sync_btn.setObjectName("primaryBtn")
         sync_btn.clicked.connect(lambda: self._sync_pbap("pb"))
         hdr.addWidget(sync_btn)
@@ -423,7 +428,7 @@ class DashboardWindow(QMainWindow):
         self.contacts_count.setObjectName("muted")
         foot.addWidget(self.contacts_count)
         foot.addStretch(1)
-        call_sel = QPushButton("󰏲 Send to Dialer")
+        call_sel = QPushButton("󰏲  Send to Dialer")
         call_sel.setObjectName("actionBtn")
         call_sel.clicked.connect(
             lambda: self._call_from_contact_item(self.contacts_list.currentItem())
@@ -442,11 +447,11 @@ class DashboardWindow(QMainWindow):
         lay.setSpacing(12)
 
         hdr = QHBoxLayout()
-        t = QLabel("Recent Calls (Bluetooth PBAP)")
+        t = QLabel("Recent calls")
         t.setObjectName("sectionTitle")
         hdr.addWidget(t)
         hdr.addStretch(1)
-        sync_btn = QPushButton("󰑐 Sync Call Log")
+        sync_btn = QPushButton("󰑐  Sync Call Log")
         sync_btn.setObjectName("primaryBtn")
         sync_btn.clicked.connect(lambda: self._sync_pbap("cch"))
         hdr.addWidget(sync_btn)
@@ -464,7 +469,7 @@ class DashboardWindow(QMainWindow):
         self.recents_count.setObjectName("muted")
         foot.addWidget(self.recents_count)
         foot.addStretch(1)
-        send_btn = QPushButton("󰏲 Open in Dialer")
+        send_btn = QPushButton("󰏲  Open in Dialer")
         send_btn.setObjectName("actionBtn")
         send_btn.clicked.connect(lambda: self._dial_from_item(self.recents_list.currentItem()))
         foot.addWidget(send_btn)
@@ -481,11 +486,11 @@ class DashboardWindow(QMainWindow):
         lay.setSpacing(12)
 
         hdr = QHBoxLayout()
-        t = QLabel("Messages (Bluetooth MAP)")
+        t = QLabel("Messages")
         t.setObjectName("sectionTitle")
         hdr.addWidget(t)
         hdr.addStretch(1)
-        sync_btn = QPushButton("󰑐 Sync Inbox")
+        sync_btn = QPushButton("󰑐  Sync")
         sync_btn.setObjectName("primaryBtn")
         sync_btn.clicked.connect(self._sync_messages)
         hdr.addWidget(sync_btn)
@@ -498,6 +503,7 @@ class DashboardWindow(QMainWindow):
         split.setSpacing(14)
 
         self.msgs_list = QListWidget()
+        self.msgs_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.msgs_list.currentItemChanged.connect(self._show_selected_message)
         split.addWidget(self.msgs_list, stretch=3)
 
@@ -521,7 +527,7 @@ class DashboardWindow(QMainWindow):
         sep.setStyleSheet("color: #2a2e3b;")
         rl.addWidget(sep)
 
-        comp_lbl = QLabel("Send SMS (via Bluetooth MAP)")
+        comp_lbl = QLabel("Reply or new message")
         comp_lbl.setObjectName("cardTitle")
         rl.addWidget(comp_lbl)
 
@@ -534,7 +540,7 @@ class DashboardWindow(QMainWindow):
         self.msg_text.setFixedHeight(80)
         rl.addWidget(self.msg_text)
 
-        send_btn = QPushButton("󰒊 Send SMS")
+        send_btn = QPushButton("󰒊  Send SMS")
         send_btn.setObjectName("primaryBtn")
         send_btn.clicked.connect(self._send_sms)
         rl.addWidget(send_btn)
@@ -592,7 +598,7 @@ class DashboardWindow(QMainWindow):
         lay.setContentsMargins(24, 20, 24, 20)
         lay.setSpacing(14)
 
-        t = QLabel("Bluetooth Device & Profiles")
+        t = QLabel("Settings")
         t.setObjectName("sectionTitle")
         lay.addWidget(t)
 
@@ -616,19 +622,19 @@ class DashboardWindow(QMainWindow):
 
         btns = QHBoxLayout()
         btns.setSpacing(10)
-        rc_audio = QPushButton("󰋋 Reconnect Audio (A2DP)")
+        rc_audio = QPushButton("󰋋  Reconnect audio")
         rc_audio.setObjectName("actionBtn")
         rc_audio.clicked.connect(self._reconnect_audio)
-        disc = QPushButton("󰂲 Disconnect Phone")
+        disc = QPushButton("󰂲  Disconnect")
         disc.setObjectName("actionBtn")
         disc.clicked.connect(self._toggle_disconnect)
-        mirror = QPushButton("󰍹 Screen Mirror (scrcpy)")
+        mirror = QPushButton("󰍹  Mirror screen")
         mirror.setObjectName("actionBtn")
         mirror.clicked.connect(self._launch_scrcpy)
-        self.hotspot_btn = QPushButton("󰐻 Hotspot Mode (5 GHz)")
+        self.hotspot_btn = QPushButton("󰐻  Use phone hotspot")
         self.hotspot_btn.setObjectName("actionBtn")
         self.hotspot_btn.setToolTip(
-            "Opt-in only: starts phone 5 GHz SoftAP (no PIN needed) for jitter-free scrcpy"
+            "Turns on the phone's hotspot and moves this computer onto it. Uses mobile data."
         )
         self.hotspot_btn.clicked.connect(self._toggle_hotspot)
         btns.addWidget(rc_audio)
@@ -644,22 +650,29 @@ class DashboardWindow(QMainWindow):
         cl = QVBoxLayout(call_card)
         cl.setContentsMargins(18, 16, 18, 16)
         cl.setSpacing(8)
-        ct = QLabel("Call Dialing Backend")
+        ct = QLabel("Phone link")
         ct.setObjectName("cardTitle")
         cl.addWidget(ct)
         cd = QLabel(
-            "Standard Bluetooth HFP call audio works natively through PipeWire. "
-            "On Linux, placing/answering calls from the PC GUI requires either oFono "
-            "or enabling the optional ADB bridge over your existing Bluetooth PAN link."
+            "Calls, notifications, mirroring and the hotspot use Android's debugging link, "
+            "which you approve once on the phone. Contacts, messages and music use Bluetooth."
         )
         cd.setWordWrap(True)
         cd.setObjectName("muted")
         cl.addWidget(cd)
         cfg = backend.load_config()
-        self.adb_chk = QCheckBox("Enable optional ADB call bridge (192.168.44.1:5555)")
+        self.adb_chk = QCheckBox("Allow calls from this computer")
         self.adb_chk.setChecked(bool(cfg.get("allow_adb_calls", False)))
         self.adb_chk.stateChanged.connect(self._save_adb_pref)
         cl.addWidget(self.adb_chk)
+        self.notif_chk = QCheckBox("Show phone notifications on this computer")
+        self.notif_chk.setChecked(bool(cfg.get("mirror_notifications", True)))
+        self.notif_chk.stateChanged.connect(self._save_notif_pref)
+        cl.addWidget(self.notif_chk)
+        self.keep_chk = QCheckBox("Keep Bluetooth and tethering on (until the phone restarts)")
+        self.keep_chk.setChecked(bool(cfg.get("keepalive", False)))
+        self.keep_chk.clicked.connect(self._toggle_keepalive)
+        cl.addWidget(self.keep_chk)
         self.dev_call_status = QLabel("")
         self.dev_call_status.setObjectName("muted")
         cl.addWidget(self.dev_call_status)
@@ -705,6 +718,7 @@ class DashboardWindow(QMainWindow):
         now = dt.datetime.now().strftime("%H:%M")
         self.side_clock.setText(now)
         self.home_clock.setText(now)
+        self._poll_files()
 
     def _fetch_state_snapshot(self) -> tuple[list[backend.PhoneDevice], tuple[str, str]]:
         return backend.list_phones(connected_only=False), backend.call_backend_info()
@@ -728,7 +742,7 @@ class DashboardWindow(QMainWindow):
             self.side_batt.setText(f"󰁹 {batt}" if active.battery is not None else "󰂯 ON")
             self.home_phone_title.setText(active.name)
             prof = " · ".join(active.profiles) if active.profiles else "Connected"
-            self.home_sub.setText(f"Battery {batt}   |   {prof}")
+            self.home_sub.setText(f"Connected   ·   Battery {batt}")
             self.home_status_lbl.setText(f"Bluetooth {active.address}")
             self.home_media.update_track(
                 active.media_status,
@@ -763,12 +777,12 @@ class DashboardWindow(QMainWindow):
             self.dev_profiles_lbl.setText("")
 
         self.dial_backend_pill.setText(call_label)
-        self.dev_call_status.setText(f"Current call backend: {call_label}")
+        self.dev_call_status.setText(f"Status: {call_label}")
         hs = backend.hotspot_status()
         if hs.get("active"):
-            self.hotspot_btn.setText("󰐻 Stop Hotspot (Back to BT)")
+            self.hotspot_btn.setText("󰐻  Stop hotspot")
         else:
-            self.hotspot_btn.setText("󰐻 Hotspot Mode (5 GHz)")
+            self.hotspot_btn.setText("󰐻  Use phone hotspot")
 
         sig = tuple((p.address, p.name, p.connected, p.battery) for p in phones)
         if sig != self._last_paired_sig:
@@ -797,10 +811,10 @@ class DashboardWindow(QMainWindow):
             return
         if kind == "pb":
             self._syncing_contacts = True
-            self.contacts_banner.show_msg("Syncing contacts over Bluetooth PBAP...", ok=True)
+            self.contacts_banner.show_msg("Syncing contacts...", ok=True)
         else:
             self._syncing_calls = True
-            self.recents_banner.show_msg("Syncing call log over Bluetooth PBAP...", ok=True)
+            self.recents_banner.show_msg("Syncing calls...", ok=True)
 
         addr = self._phone.address
 
@@ -828,7 +842,7 @@ class DashboardWindow(QMainWindow):
             return
         self._syncing_msgs = True
         self.msgs_banner.show_msg(
-            "Requesting SMS inbox via Bluetooth MAP (check phone for permission prompt)...",
+            "Syncing messages. If your phone asks for access, tap Allow...",
             ok=True,
         )
         addr = self._phone.address
@@ -883,13 +897,19 @@ class DashboardWindow(QMainWindow):
         self.home_calls_peek.setText("<br>".join(lines))
 
     def _render_messages(self) -> None:
+        cur = self.msgs_list.currentItem()
+        keep = cur.data(Qt.ItemDataRole.UserRole).handle if cur else None
+        self.msgs_list.blockSignals(True)
         self.msgs_list.clear()
         for m in self._messages:
-            title = m.sender_name or m.sender or "Unknown"
-            snippet = (m.body or m.subject).replace("\n", " ")[:65]
-            it = QListWidgetItem(f"󰍡  {title}  ·  {m.timestamp}\n     {snippet}")
+            title = backend.lookup_contact_name(m.sender, self._contacts) or m.sender_name or m.sender or "Unknown"
+            snippet = " ".join((m.body or m.subject).split())[:60]
+            it = QListWidgetItem(f"{'' if m.read else '● '}{title}  ·  {m.timestamp}\n{snippet}")
             it.setData(Qt.ItemDataRole.UserRole, m)
             self.msgs_list.addItem(it)
+            if m.handle == keep:
+                self.msgs_list.setCurrentItem(it)
+        self.msgs_list.blockSignals(False)
 
     def _show_selected_message(self, cur: QListWidgetItem | None) -> None:
         if not cur:
@@ -899,7 +919,7 @@ class DashboardWindow(QMainWindow):
             return
         self.msg_view_hdr.setText(f"{m.sender_name or m.sender}  ·  {m.timestamp}")
         self.msg_view_body.setText(m.body or m.subject or "(empty message)")
-        if m.sender:
+        if m.sender and not self.msg_text.toPlainText().strip():
             self.msg_to.setText(m.sender)
 
     def _send_sms(self) -> None:
@@ -911,7 +931,7 @@ class DashboardWindow(QMainWindow):
         if not to or not body:
             self.msgs_banner.show_msg("Enter both a recipient and message text.", ok=False)
             return
-        self.msgs_banner.show_msg("Sending SMS over Bluetooth MAP...", ok=True)
+        self.msgs_banner.show_msg("Sending...", ok=True)
         addr = self._phone.address
 
         def _done(res):
@@ -954,7 +974,7 @@ class DashboardWindow(QMainWindow):
                 lambda r: (self.dev_banner.show_msg(r[1], ok=r[0]), self._refresh_state()),
             )
         else:
-            self.dev_banner.show_msg("Starting 5 GHz SoftAP on phone (no PIN needed)...", ok=True)
+            self.dev_banner.show_msg("Turning on the phone's hotspot. This can take 30 seconds...", ok=True)
             self._spawn(
                 backend.hotspot_enable,
                 lambda r: (self.dev_banner.show_msg(r[1], ok=r[0]), self._refresh_state()),
@@ -1001,6 +1021,70 @@ class DashboardWindow(QMainWindow):
         cfg["allow_adb_calls"] = self.adb_chk.isChecked()
         backend.save_config(cfg)
         self._refresh_state()
+
+    def _save_notif_pref(self, _state: int) -> None:
+        cfg = backend.load_config()
+        cfg["mirror_notifications"] = self.notif_chk.isChecked()
+        backend.save_config(cfg)
+
+    def _toggle_keepalive(self, on: bool) -> None:
+        def _done(res):
+            ok, msg = res
+            if ok:
+                cfg = backend.load_config()
+                cfg["keepalive"] = on
+                backend.save_config(cfg)
+            else:
+                self.keep_chk.setChecked(not on)
+            self.dev_banner.show_msg(("Keep-alive is on." if on else "Keep-alive is off.") if ok else msg, ok=ok)
+
+        self._spawn(backend.keepalive, _done, "start" if on else "stop")
+
+    # ---------------- Notifications Page ----------------
+
+    def _build_alerts_page(self) -> None:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(24, 20, 24, 20)
+        lay.setSpacing(12)
+        t = QLabel("Notifications")
+        t.setObjectName("sectionTitle")
+        lay.addWidget(t)
+        self.alerts_empty = QLabel("Nothing new on your phone.")
+        self.alerts_empty.setObjectName("muted")
+        lay.addWidget(self.alerts_empty)
+        self.alerts_list = QListWidget()
+        self.alerts_list.setWordWrap(True)
+        self.alerts_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        lay.addWidget(self.alerts_list, stretch=1)
+        self.stack.addWidget(page)
+
+    def _poll_files(self) -> None:
+        """Pick up what the background watcher has synced."""
+        for path, reload in (
+            (notifications.STORE, self._render_alerts),
+            (backend.CACHE_DIR / "messages.json", self._reload_messages),
+        ):
+            try:
+                m = path.stat().st_mtime_ns
+            except OSError:
+                m = 0
+            if self._mtimes.get(path) != m:
+                self._mtimes[path] = m
+                reload()
+
+    def _reload_messages(self) -> None:
+        self._messages = backend.load_cached_messages()
+        self._render_messages()
+
+    def _render_alerts(self) -> None:
+        items = notifications.load()
+        self.alerts_list.clear()
+        for n in items:
+            when = dt.datetime.fromtimestamp(n.when / 1000).strftime("%H:%M") if n.when else ""
+            head = "  ·  ".join(x for x in (n.app, n.title, when) if x)
+            self.alerts_list.addItem(QListWidgetItem(f"{head}\n{n.text[:240]}".rstrip()))
+        self.alerts_empty.setVisible(not items)
 
     # ---------------- Single-Instance IPC ----------------
 
@@ -1050,7 +1134,7 @@ class DashboardWindow(QMainWindow):
 
 
 class QuickPopupWindow(QWidget):
-    """Minimal, airy CarPlay quick-dock popup anchored beneath the polybar."""
+    """Minimal, airy Phone Dock quick-dock popup anchored beneath the polybar."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -1086,7 +1170,7 @@ class QuickPopupWindow(QWidget):
             hdr.addWidget(batt)
         lay.addLayout(hdr)
 
-        # Clean 2x2 core CarPlay tiles
+        # Clean 2x2 core Phone Dock tiles
         grid = QGridLayout()
         grid.setSpacing(10)
         tiles = [
@@ -1116,18 +1200,21 @@ class QuickPopupWindow(QWidget):
         prev_btn = QPushButton("󰒮")
         prev_btn.setObjectName("mediaBtn")
         prev_btn.setFixedSize(28, 28)
+        prev_btn.setStyleSheet("border-radius: 14px;")
         prev_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         prev_btn.clicked.connect(lambda: self._media_action("previous"))
 
         self.play_btn = QPushButton("󰐊")
         self.play_btn.setObjectName("mediaPlayBtn")
         self.play_btn.setFixedSize(30, 30)
+        self.play_btn.setStyleSheet("border-radius: 15px;")
         self.play_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.play_btn.clicked.connect(lambda: self._media_action("playpause"))
 
         next_btn = QPushButton("󰒭")
         next_btn.setObjectName("mediaBtn")
         next_btn.setFixedSize(28, 28)
+        next_btn.setStyleSheet("border-radius: 14px;")
         next_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         next_btn.clicked.connect(lambda: self._media_action("next"))
 
@@ -1149,7 +1236,8 @@ class QuickPopupWindow(QWidget):
         mirror_btn = QPushButton("󰍹")
         mirror_btn.setObjectName("actionBtn")
         mirror_btn.setFixedSize(38, 36)
-        mirror_btn.setToolTip("Screen Mirror (scrcpy)")
+        mirror_btn.setStyleSheet("padding: 0; font-size: 16px;")
+        mirror_btn.setToolTip("Mirror screen")
         mirror_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         mirror_btn.clicked.connect(self._mirror)
         foot.addWidget(mirror_btn)
@@ -1157,6 +1245,7 @@ class QuickPopupWindow(QWidget):
         dev_btn = QPushButton("󰒓")
         dev_btn.setObjectName("actionBtn")
         dev_btn.setFixedSize(38, 36)
+        dev_btn.setStyleSheet("padding: 0; font-size: 16px;")
         dev_btn.setToolTip("Device & Bluetooth Settings")
         dev_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         dev_btn.clicked.connect(lambda: self._open("device"))
@@ -1212,7 +1301,7 @@ class QuickPopupWindow(QWidget):
 
 
 class IncomingCallWindow(QWidget):
-    """CarPlay-style floating incoming/active call banner at top-center of screen."""
+    """Phone Dock-style floating incoming/active call banner at top-center of screen."""
 
     call_ipc = pyqtSignal(str)
 
@@ -1264,7 +1353,7 @@ class IncomingCallWindow(QWidget):
 
         btns = QHBoxLayout()
         btns.setSpacing(8)
-        self.decline_btn = QPushButton("󰏱")
+        self.decline_btn = QPushButton("󰏵")
         self.decline_btn.setFixedSize(46, 46)
         self.decline_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.decline_btn.setStyleSheet(

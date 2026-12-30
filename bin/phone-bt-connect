@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Bring up the phone's Bluetooth PAN link and ADB over that link.
-MAC="B0:C2:C7:D7:B5:27"
+CONF="${XDG_CONFIG_HOME:-$HOME/.config}/phone-car/link.conf"
+[ -r "$CONF" ] && . "$CONF"
+: "${MAC:?Set MAC in $CONF}"
 PAN_CON="phone-pan"
-PHONE_IP="192.168.44.1"
-USB_SERIAL="ZY22K6DN3F"
+PHONE_IP="${PHONE_IP:-192.168.44.1}"
+USB_SERIAL="${USB_SERIAL:-none}"
 HELPER="$HOME/.local/bin/phone-bt-enable-tether"
 log() { echo "[$(date +%H:%M:%S)] $*"; }
 
@@ -55,6 +57,18 @@ if ! pan_ok; then
   fi
 fi
 
+LAN_FILE="${XDG_CACHE_HOME:-$HOME/.cache}/phone-car/phone-lan-ip"
+if ! pan_ok && [ -s "$LAN_FILE" ]; then
+  # Same Wi-Fi as last time? Then tethering can be switched on without unlocking the phone.
+  LAN="$(cat "$LAN_FILE"):5555"
+  timeout 4 adb connect "$LAN" >/dev/null 2>&1 || true
+  if timeout 15 adb -s "$LAN" shell 'CLASSPATH=/data/local/tmp/phonedock-tether.jar app_process / Tether start bluetooth' 2>/dev/null | grep -q OK; then
+    log "turned on Bluetooth tethering over Wi-Fi"
+    sleep 3
+  fi
+  timeout 3 adb disconnect "$LAN" >/dev/null 2>&1 || true
+fi
+
 if ! pan_ok; then
   if ! pan_has_ip; then
     timeout 12 nmcli connection up "$PAN_CON" >/dev/null 2>&1 || true
@@ -102,6 +116,8 @@ if ! adb_bt_ready; then
 fi
 
 if adb_bt_ready; then
+  IP=$(timeout 5 adb -s "${PHONE_IP}:5555" shell 'ip -4 -o addr show wlan0' 2>/dev/null | sed -nE 's/.*inet ([0-9.]+).*/\1/p')
+  [ -n "$IP" ] && mkdir -p "${LAN_FILE%/*}" && echo "$IP" > "$LAN_FILE"
   log "ready: bluetooth PAN=${PHONE_IP} adb=${PHONE_IP}:5555"
   exit 0
 else

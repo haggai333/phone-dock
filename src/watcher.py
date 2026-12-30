@@ -5,11 +5,13 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import backend
+import notifications
 
 LAUNCHER = str(Path.home() / ".local" / "bin" / "phone-car")
 
@@ -98,7 +100,56 @@ def _write_bar_label(phone, call_info: dict, accent: str, sep_color: str) -> Non
         pass
 
 
+_sync_now = threading.Event()
+
+
+def _message_loop() -> None:
+    """Sync texts when one arrives and every five minutes. Slow, so it has its own thread."""
+    while True:
+        try:
+            _sync_now.clear()
+            phone = backend.active_phone()
+            if phone:
+                backend.sync_map_messages(phone.address)
+                cfg = backend.load_config()
+                if cfg.get("keepalive"):
+                    backend.keepalive("start")  # comes back after a phone restart
+        except Exception as exc:
+            print(f"messages: {exc}", file=sys.stderr, flush=True)
+        _sync_now.wait(300)
+
+
+def _notification_loop() -> None:
+    """Mirror notifications as they appear."""
+    tracker = notifications.Tracker()
+    while True:
+        wait = 3.0
+        try:
+            cfg = backend.load_config()
+            serial = cfg.get("adb_serial", "192.168.44.1:5555")
+            got_sms = False
+            if cfg.get("mirror_notifications", True) and backend.adb_available(serial):
+                items = notifications.fetch(serial)
+                fresh = tracker.update(items)
+                notifications.save(items)
+                muted = set(cfg.get("muted_apps", []))
+                for n in fresh[:5]:
+                    if n.package not in muted:
+                        notifications.popup(n)
+                got_sms = any(n.package in notifications.SMS_PACKAGES for n in fresh)
+            else:
+                wait = 6.0
+            if got_sms:
+                _sync_now.set()
+        except Exception as exc:
+            print(f"notifications: {exc}", file=sys.stderr, flush=True)
+            wait = 8.0
+        time.sleep(wait)
+
+
 def main() -> int:
+    threading.Thread(target=_notification_loop, daemon=True).start()
+    threading.Thread(target=_message_loop, daemon=True).start()
     accent, sep_color = _load_bar_colors()
     last_state = "idle"
     last_number = ""

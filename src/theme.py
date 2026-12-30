@@ -1,4 +1,4 @@
-"""Active desktop theme reader and Apple CarPlay-inspired dark Qt styling."""
+"""Active desktop theme reader and Apple Phone Dock-inspired dark Qt styling."""
 from __future__ import annotations
 
 import subprocess

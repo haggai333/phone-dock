@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Launcher for the CarPlay-style Bluetooth Phone Dashboard & Polybar module.
+# Launcher for the Bluetooth Phone Dashboard & Polybar module.
 # Commands:
 #   phone-car bar                 Polybar label (prints nothing when no phone connected)
-#   phone-car popup               Toggle the CarPlay quick-dock popup below the bar
+#   phone-car popup               Toggle the quick-dock popup below the bar
 #   phone-car open [tab]          Open/focus the full dashboard (home|dialer|contacts|recents|messages|media|device)
 #   phone-car incoming <st> <num> <name>  Show the floating incoming/active call popup
 #   phone-car test-call [num]     Preview the incoming call popup (demo mode)
 #   phone-car watch               Run the background incoming-call watcher daemon
 #   phone-car hotspot on|off|status  Toggle opt-in 5 GHz phone hotspot for jitter-free scrcpy
+#   phone-car keepalive start|stop|status  Keep Bluetooth tethering on
 #   phone-car media <action>      AVRCP action (playpause|play|pause|next|previous|stop)
 #   phone-car status              JSON status dump
 
@@ -68,6 +69,9 @@ elif act == "off":
 else:
     print(json.dumps(backend.hotspot_status(), indent=2))
 PY
+        ;;
+    keepalive)
+        exec python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import backend; ok, m = backend.keepalive(sys.argv[2]); print(m); sys.exit(not ok)' "$APP_DIR" "${2:-status}"
         ;;
     media)
         exec python3 - "$APP_DIR" "$ARG" <<'PY'

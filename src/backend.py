@@ -24,9 +24,7 @@ CONFIG_FILE = Path.home() / ".config" / "phone-car" / "config.json"
 SOCK_PATH = f"/run/user/{os.getuid()}/phone-car.sock"
 CALL_SOCK_PATH = f"/run/user/{os.getuid()}/phone-car-call.sock"
 CALL_STATE_FILE = Path(f"/run/user/{os.getuid()}/phone-car-call.json")
-HOTSPOT_CFG_FILE = CONFIG_FILE.parent / "hotspot.json"
 HOTSPOT_STATE_FILE = Path(f"/run/user/{os.getuid()}/phone-car-hotspot.json")
-HOTSPOT_SSID = "PhoneCar-5G"
 BAR_LABEL_FILE = Path(f"/run/user/{os.getuid()}/phone-car-bar.txt")
 
 _adb_cache: tuple[float, str, bool] = (0.0, "", False)
@@ -93,6 +91,37 @@ def save_config(cfg: dict) -> None:
 
 def _ensure_cache() -> None:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(CACHE_DIR, 0o700)
+
+
+def _write_private(path: Path, text: str) -> None:
+    tmp = path.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    tmp.replace(path)
+
+
+class _ObexLock:
+    """One OBEX session at a time, across the dashboard and the watcher."""
+
+    def __enter__(self):
+        import fcntl
+        self._f = open(f"/run/user/{os.getuid()}/phone-car-obex.lock", "w")
+        fcntl.flock(self._f, fcntl.LOCK_EX)
+
+    def __exit__(self, *_a):
+        self._f.close()
+
+
+def _locked(fn):
+    import functools
+
+    @functools.wraps(fn)
+    def inner(*a, **k):
+        with _ObexLock():
+            return fn(*a, **k)
+    return inner
 
 
 def _dbus_mod():
@@ -326,6 +355,7 @@ def _wait_obex_transfer(bus, tr_path: str, out_file: Path, timeout_s: float = 20
     return out_file.exists() and out_file.stat().st_size > 0
 
 
+@_locked
 def sync_pbap(
     address: str,
     kind: str = "pb",
@@ -355,7 +385,7 @@ def sync_pbap(
         pb.Select("int", kind, timeout=8)
         opts = {"Format": "vcard30"}
         if max_count > 0:
-            opts["MaxListCount"] = dbus.UInt16(min(max_count, 1000))
+            opts["MaxCount"] = dbus.UInt16(min(max_count, 1000))
         tr_path, _ = pb.PullAll(str(tmp_file), opts, timeout=10)
         ok = _wait_obex_transfer(bus, str(tr_path), tmp_file, timeout_s=timeout_s)
         if not ok or not tmp_file.exists() or tmp_file.stat().st_size == 0:
@@ -418,8 +448,9 @@ def _format_map_ts(raw: str) -> str:
     return f"{y}-{mo}-{d} {h}:{mi}"
 
 
+@_locked
 def sync_map_messages(
-    address: str, folder: str = "inbox", max_count: int = 25
+    address: str, folder: str = "inbox", max_count: int = 40
 ) -> tuple[bool, str, list[SmsMessage]]:
     """List & fetch SMS messages over standard OBEX MAP (non-blocking thread caller expected)."""
     _ensure_cache()
@@ -443,8 +474,8 @@ def sync_map_messages(
         listing = ma.ListMessages(
             folder,
             {
-                "MaxListCount": dbus.UInt16(max_count),
-                "SubjectLength": dbus.Byte(120),
+                "MaxCount": dbus.UInt16(max_count),
+                "SubjectLength": dbus.Byte(255),
             },
             timeout=10,
         )
@@ -458,6 +489,8 @@ def sync_map_messages(
             read = bool(meta.get("Read", True))
             body = subject
             try:
+                if len(subject.encode()) < 240:
+                    raise LookupError  # listing already holds the whole text
                 msg_if = dbus.Interface(
                     bus.get_object("org.bluez.obex", obj_path),
                     "org.bluez.obex.Message1",
@@ -486,7 +519,7 @@ def sync_map_messages(
                 )
             )
         msgs.sort(key=lambda m: m.timestamp, reverse=True)
-        cache_file.write_text(json.dumps([asdict(m) for m in msgs], indent=2))
+        _write_private(cache_file, json.dumps([asdict(m) for m in msgs]))
         return True, f"Synced {len(msgs)} messages over Bluetooth MAP", msgs
     except Exception as exc:
         msg = str(exc)
@@ -504,6 +537,7 @@ def sync_map_messages(
                 pass
 
 
+@_locked
 def send_sms_map(address: str, recipient: str, text: str) -> tuple[bool, str]:
     """Send an SMS over standard Bluetooth OBEX MAP PushMessage."""
     sess = None
@@ -528,8 +562,10 @@ def send_sms_map(address: str, recipient: str, text: str) -> tuple[bool, str]:
         ) as tf:
             tf.write(build_bmessage(recipient, text))
             tmp_path = Path(tf.name)
-        ma.PushMessage(str(tmp_path), "outbox", {}, timeout=12)
-        return True, "Message queued via Bluetooth MAP"
+        tr_path, _ = ma.PushMessage(str(tmp_path), "outbox", {}, timeout=12)
+        if not _wait_obex_transfer(bus, str(tr_path), tmp_path, timeout_s=15):
+            return False, "The phone rejected the message."
+        return True, "Handed to the phone for sending"
     except Exception as exc:
         return False, f"MAP send failed: {exc}"
     finally:
@@ -556,9 +592,9 @@ def call_backend_info() -> tuple[str, str]:
     cfg = load_config()
     if cfg.get("allow_adb_calls"):
         if adb_available(cfg.get("adb_serial", "192.168.44.1:5555")):
-            return "adb", "ADB Bridge (optional)"
-        return "adb_offline", "ADB Bridge (offline)"
-    return "none", "Audio via HFP · install oFono or enable ADB bridge to dial"
+            return "adb", "Calls ready"
+        return "adb_offline", "Phone link offline"
+    return "none", "Calling is off (see Settings)"
 
 
 def adb_available(serial: str = "192.168.44.1:5555") -> bool:
@@ -630,13 +666,13 @@ def place_call(number: str) -> tuple[bool, str]:
     )
 
 
-def lookup_contact_name(number: str) -> str:
+def lookup_contact_name(number: str, contacts: list | None = None) -> str:
     """Resolve a phone number to a contact name using cached PBAP contacts."""
     digits = re.sub(r"\D", "", number or "")
     if not digits:
         return ""
     tail = digits[-9:] if len(digits) >= 9 else digits
-    for c in load_cached_contacts():
+    for c in load_cached_contacts() if contacts is None else contacts:
         for ph in c.phones:
             pd = re.sub(r"\D", "", ph)
             if not pd:
@@ -814,163 +850,135 @@ def hangup_call() -> tuple[bool, str]:
     return False, "No call-control backend active (see Device tab)"
 
 
-# ---- Opt-in 5 GHz Hotspot for jitter-free scrcpy (no PIN needed) ----
+# ---- Phone helper: hotspot and tethering (runs as the adb shell user, no PIN) ----
 
-def _hotspot_passphrase() -> str:
-    import secrets
-    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-    if HOTSPOT_CFG_FILE.exists():
-        try:
-            data = json.loads(HOTSPOT_CFG_FILE.read_text())
-            pw = str(data.get("passphrase", ""))
-            if len(pw) >= 12:
-                return pw
-        except Exception:
-            pass
-    pw = secrets.token_urlsafe(12)
-    HOTSPOT_CFG_FILE.write_text(json.dumps({"ssid": HOTSPOT_SSID, "passphrase": pw}, indent=2))
-    os.chmod(HOTSPOT_CFG_FILE, 0o600)
-    return pw
+PHONE_DIR = "/data/local/tmp"
+PHONE_ASSETS = Path(__file__).resolve().parent / "phone"
+
+
+def _adb(serial: str, *args: str, timeout: float = 15) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(["adb", "-s", serial, *args], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(args, 124, "", "timed out")
+
+
+def _nmcli(*args: str, timeout: float = 25) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(["nmcli", *args], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(args, 124, "", "timed out")
+
+
+def install_phone_helper(serial: str) -> bool:
+    for src, dst in (("tether.jar", "phonedock-tether.jar"), ("keepalive.sh", "phonedock-keepalive.sh")):
+        if _adb(serial, "push", str(PHONE_ASSETS / src), f"{PHONE_DIR}/{dst}").returncode:
+            return False
+    return True
+
+
+def _tether(serial: str, *args: str) -> subprocess.CompletedProcess:
+    return _adb(serial, "shell", f"CLASSPATH={PHONE_DIR}/phonedock-tether.jar app_process / Tether {' '.join(args)}", timeout=20)
+
+
+def keepalive(action: str) -> tuple[bool, str]:
+    """start|stop|status the on-phone loop that keeps Bluetooth tethering on (until the phone reboots)."""
+    serial = load_config().get("adb_serial", "192.168.44.1:5555")
+    if action == "start" and not install_phone_helper(serial):
+        return False, "Phone link not reachable."
+    r = _adb(serial, "shell", f"sh {PHONE_DIR}/phonedock-keepalive.sh {action}")
+    return r.returncode == 0, (r.stdout or r.stderr).strip()
 
 
 def _current_wifi_conn() -> str:
-    try:
-        out = subprocess.run(
-            ["nmcli", "-t", "-f", "TYPE,NAME", "connection", "show", "--active"],
-            capture_output=True,
-            text=True,
-            timeout=2.0,
-        ).stdout
-        for line in out.splitlines():
-            if line.startswith("802-11-wireless:"):
-                return line.split(":", 1)[1].strip()
-    except Exception:
-        pass
+    for line in _nmcli("-t", "-f", "TYPE,NAME", "connection", "show", "--active").stdout.splitlines():
+        if line.startswith("802-11-wireless:"):
+            return line.split(":", 1)[1].replace("\\:", ":")
+    return ""
+
+
+def _wifi_device() -> str:
+    for line in _nmcli("-t", "-f", "DEVICE,TYPE", "device").stdout.splitlines():
+        dev, _, kind = line.partition(":")
+        if kind == "wifi":
+            return dev
     return ""
 
 
 def hotspot_status() -> dict:
     try:
-        if HOTSPOT_STATE_FILE.exists():
-            data = json.loads(HOTSPOT_STATE_FILE.read_text())
-            if data.get("active"):
-                return data
+        data = json.loads(HOTSPOT_STATE_FILE.read_text())
+        if data.get("active"):
+            return data
     except Exception:
         pass
     return {"active": False, "serial": "", "prev_wifi": ""}
 
 
 def _write_hotspot_state(data: dict) -> None:
-    try:
-        HOTSPOT_STATE_FILE.write_text(json.dumps(data))
-    except Exception:
-        pass
+    HOTSPOT_STATE_FILE.write_text(json.dumps(data))
 
 
 def hotspot_enable() -> tuple[bool, str]:
-    """Start 5 GHz SoftAP on the phone via ADB (no unlock/PIN) and connect laptop Wi-Fi."""
-    bt_serial = load_config().get("adb_serial", "192.168.44.1:5555")
-    if not adb_available(bt_serial):
-        return False, "Bluetooth ADB link not reachable — keep phone BT tethering on first."
-
-    prev_wifi = _current_wifi_conn()
-    if prev_wifi == HOTSPOT_SSID:
-        prev_wifi = hotspot_status().get("prev_wifi", "")
-    pw = _hotspot_passphrase()
-
-    # Try 5 GHz first (zero 2.4 GHz Bluetooth audio interference); fallback to 2.4 GHz
-    started = False
-    band_used = "5 GHz"
-    for band, label in [("-b 5", "5 GHz"), ("-b 2", "2.4 GHz")]:
-        res = subprocess.run(
-            [
-                "adb",
-                "-s",
-                bt_serial,
-                "shell",
-                f"cmd wifi start-softap {HOTSPOT_SSID} wpa2 {pw} {band}",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=8,
-        )
-        if res.returncode == 0 and "fail" not in (res.stdout + res.stderr).lower():
-            started = True
-            band_used = label
-            break
-    if not started:
-        return False, "Phone refused to start SoftAP (start-softap failed)."
-
-    # Connect laptop Wi-Fi to the new hotspot (retry while AP initializes)
-    connected = False
-    for _ in range(4):
-        time.sleep(1.5)
-        subprocess.run(["nmcli", "dev", "wifi", "rescan"], capture_output=True, timeout=4)
-        c = subprocess.run(
-            ["nmcli", "dev", "wifi", "connect", HOTSPOT_SSID, "password", pw],
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        if c.returncode == 0:
-            connected = True
-            break
-    if not connected:
-        subprocess.run(["adb", "-s", bt_serial, "shell", "cmd wifi stop-softap"], capture_output=True, timeout=5)
-        return False, "Hotspot started, but laptop failed to join PhoneCar-5G."
-
-    # Find phone gateway IP on the Wi-Fi interface
-    gw = ""
+    """Turn on the phone's own hotspot and move this computer's Wi-Fi onto it."""
+    serial = load_config().get("adb_serial", "192.168.44.1:5555")
+    if not install_phone_helper(serial):
+        return False, "Phone link not reachable. Turn on Bluetooth tethering first."
     try:
-        rt = subprocess.run(["ip", "route", "show", "dev", "wlp4s0"], capture_output=True, text=True, timeout=2).stdout
-        m = re.search(r"default via (\d+\.\d+\.\d+\.\d+)", rt)
-        if m:
-            gw = m.group(1)
-    except Exception:
-        pass
-    if not gw:
-        gw = "192.168.43.1"
-
-    wifi_serial = f"{gw}:5555"
-    subprocess.run(["adb", "connect", wifi_serial], capture_output=True, text=True, timeout=5)
-    _write_hotspot_state(
-        {"active": True, "serial": wifi_serial, "prev_wifi": prev_wifi, "band": band_used}
-    )
-    return True, f"Hotspot active ({band_used}) — scrcpy now uses {wifi_serial} with no BT jitter!"
+        conf = json.loads(_tether(serial, "config").stdout)
+    except ValueError:
+        return False, "Could not read the phone's hotspot settings."
+    ssid, pw = conf["ssid"], conf["passphrase"]
+    dev, prev = _wifi_device(), _current_wifi_conn()
+    if not dev:
+        return False, "This computer has no Wi-Fi adapter."
+    r = _tether(serial, "start", "wifi")
+    if r.returncode:
+        return False, f"The phone did not start its hotspot: {r.stderr.strip()[:120]}"
+    # Record it now, so "off" can always undo a half-finished switch.
+    state = {"active": True, "serial": "", "prev_wifi": prev, "ssid": ssid}
+    _write_hotspot_state(state)
+    joined = False
+    for _ in range(5):
+        time.sleep(2)
+        _nmcli("device", "wifi", "rescan", "ifname", dev, timeout=5)
+        cmd = ["--wait", "20", "device", "wifi", "connect", ssid, "ifname", dev]
+        if _nmcli(*cmd, *(["password", pw] if pw else [])).returncode == 0:
+            joined = True
+            break
+    if not joined:
+        hotspot_disable()
+        return False, f"The hotspot started but this computer could not join it. Restored {prev or 'Wi-Fi'}."
+    gw = _nmcli("-g", "IP4.GATEWAY", "device", "show", dev).stdout.strip()
+    if gw:
+        subprocess.run(["adb", "connect", f"{gw}:5555"], capture_output=True, timeout=8)
+        if _adb(f"{gw}:5555", "get-state", timeout=5).stdout.strip() == "device":
+            state["serial"] = f"{gw}:5555"
+            _write_hotspot_state(state)
+    return True, "On the phone's hotspot. This uses mobile data."
 
 
 def hotspot_disable() -> tuple[bool, str]:
-    """Stop phone SoftAP and switch laptop Wi-Fi back to its previous network."""
     st = hotspot_status()
-    prev_wifi = st.get("prev_wifi", "")
-    wifi_serial = st.get("serial", "")
-    bt_serial = load_config().get("adb_serial", "192.168.44.1:5555")
-
-    # Stop SoftAP via whichever ADB link is reachable
-    for ser in [wifi_serial, bt_serial]:
-        if ser:
-            subprocess.run(
-                ["adb", "-s", ser, "shell", "cmd wifi stop-softap"],
-                capture_output=True,
-                timeout=4,
-            )
+    prev, wifi_serial = st.get("prev_wifi", ""), st.get("serial", "")
+    bt = load_config().get("adb_serial", "192.168.44.1:5555")
+    stopped = any(_tether(s, "stop", "wifi").returncode == 0 for s in (bt, wifi_serial) if s)
     if wifi_serial:
-        subprocess.run(["adb", "disconnect", wifi_serial], capture_output=True, timeout=3)
-
-    if prev_wifi and prev_wifi != HOTSPOT_SSID:
-        subprocess.run(
-            ["nmcli", "connection", "up", "id", prev_wifi],
-            capture_output=True,
-            timeout=12,
-        )
+        _adb(wifi_serial, "disconnect", wifi_serial, timeout=5)
+    restored = not prev or prev == st.get("ssid") or _nmcli("connection", "up", "id", prev).returncode == 0
     _write_hotspot_state({"active": False, "serial": "", "prev_wifi": ""})
-    msg = f"Hotspot off — back on Bluetooth" + (f" & Wi-Fi ({prev_wifi})" if prev_wifi else "")
-    return True, msg
+    if not stopped:
+        return False, "Could not reach the phone. Turn its hotspot off by hand."
+    return restored, "Hotspot off." + (f" Back on {prev}." if prev and restored else "" if restored else f" Could not rejoin {prev}.")
 
 
 def launch_scrcpy() -> tuple[bool, str]:
     scrcpy_bin = Path.home() / ".local" / "bin" / "scrcpy"
     cmd = [str(scrcpy_bin)] if scrcpy_bin.exists() else ["scrcpy"]
+    hs = hotspot_status()
+    serial = hs.get("serial") or load_config().get("adb_serial", "")
+    if serial and adb_available(serial):
+        cmd += ["-s", serial]
     try:
         subprocess.Popen(
             cmd,
