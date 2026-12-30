@@ -122,11 +122,15 @@ def _message_loop() -> None:
 def _notification_loop() -> None:
     """Mirror notifications as they appear."""
     tracker = notifications.Tracker()
+    next_link = 0.0
     while True:
         wait = 3.0
         try:
+            if time.monotonic() >= next_link:
+                next_link = time.monotonic() + 30
+                backend.keep_wifi_link()
             cfg = backend.load_config()
-            serial = cfg.get("adb_serial", "192.168.44.1:5555")
+            serial = backend.link_serial()
             got_sms = False
             if cfg.get("mirror_notifications", True) and backend.adb_available(serial):
                 items = notifications.fetch(serial)

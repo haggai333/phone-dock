@@ -25,9 +25,10 @@ SOCK_PATH = f"/run/user/{os.getuid()}/phone-car.sock"
 CALL_SOCK_PATH = f"/run/user/{os.getuid()}/phone-car-call.sock"
 CALL_STATE_FILE = Path(f"/run/user/{os.getuid()}/phone-car-call.json")
 HOTSPOT_STATE_FILE = Path(f"/run/user/{os.getuid()}/phone-car-hotspot.json")
+LINK_STATE_FILE = Path(f"/run/user/{os.getuid()}/phone-car-link.json")
 BAR_LABEL_FILE = Path(f"/run/user/{os.getuid()}/phone-car-bar.txt")
 
-_adb_cache: tuple[float, str, bool] = (0.0, "", False)
+_adb_cache: tuple[float, str] = (0.0, "")
 
 PHONE_UUIDS = {
     "0000111f-0000-1000-8000-00805f9b34fb",  # Handsfree Audio Gateway
@@ -591,7 +592,7 @@ def call_backend_info() -> tuple[str, str]:
         pass
     cfg = load_config()
     if cfg.get("allow_adb_calls"):
-        if adb_available(cfg.get("adb_serial", "192.168.44.1:5555")):
+        if adb_available(link_serial()):
             return "adb", "Calls ready"
         return "adb_offline", "Phone link offline"
     return "none", "Calling is off (see Settings)"
@@ -600,18 +601,92 @@ def call_backend_info() -> tuple[str, str]:
 def adb_available(serial: str = "192.168.44.1:5555") -> bool:
     global _adb_cache
     now = time.monotonic()
-    ts, cached_serial, cached_val = _adb_cache
-    if cached_serial == serial and (now - ts) < 6.0:
-        return cached_val
+    if now - _adb_cache[0] >= 4.0:
+        try:
+            out = subprocess.run(["adb", "devices"], capture_output=True, text=True, timeout=1.5).stdout
+        except Exception:
+            out = ""
+        _adb_cache = (now, out)
+    return f"{serial}\tdevice" in _adb_cache[1]
+
+
+def link_state() -> dict:
     try:
-        out = subprocess.run(
-            ["adb", "devices"], capture_output=True, text=True, timeout=1.5
-        ).stdout
-        ok = f"{serial}\tdevice" in out
+        return json.loads(LINK_STATE_FILE.read_text())
     except Exception:
-        ok = False
-    _adb_cache = (now, serial, ok)
-    return ok
+        return {}
+
+
+def link_serial() -> str:
+    """Best phone link right now: shared Wi-Fi or hotspot when chosen and up, otherwise Bluetooth."""
+    for st in (hotspot_status(), link_state()):
+        if st.get("serial") and adb_available(st["serial"]):
+            return st["serial"]
+    return load_config().get("adb_serial", "192.168.44.1:5555")
+
+
+def link_mode() -> str:
+    """bluetooth | wifi | hotspot, as chosen by the user."""
+    if hotspot_status()["active"]:
+        return "hotspot"
+    return "wifi" if link_state().get("serial") else "bluetooth"
+
+
+def _phone_wifi_ip() -> str:
+    """Ask the phone over Bluetooth; otherwise use the address it had last time."""
+    bt = load_config().get("adb_serial", "192.168.44.1:5555")
+    out = _adb(bt, "shell", "ip -4 -o addr show wlan0", timeout=5).stdout
+    m = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", out)
+    if m:
+        return m.group(1)
+    try:
+        return (CACHE_DIR / "phone-lan-ip").read_text().strip()
+    except OSError:
+        return ""
+
+
+def wifi_enable() -> tuple[bool, str]:
+    """Talk to the phone through the Wi-Fi network both devices are already on."""
+    global _adb_cache
+    if hotspot_status()["active"]:
+        ok, msg = hotspot_disable()
+        if not ok:
+            return False, msg
+        time.sleep(6)  # the phone needs a moment to rejoin its Wi-Fi
+    ip = _phone_wifi_ip()
+    if not ip:
+        return False, "The phone is not on Wi-Fi."
+    serial = f"{ip}:5555"
+    for _ in range(3):
+        try:
+            subprocess.run(["adb", "connect", serial], capture_output=True, timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        if _adb(serial, "get-state", timeout=4).stdout.strip() == "device":
+            LINK_STATE_FILE.write_text(json.dumps({"serial": serial}))
+            _adb_cache = (0.0, "")
+            return True, "Connected over the same Wi-Fi. No mobile data used."
+        time.sleep(1.5)
+    return False, "Could not reach the phone. Check that both are on the same Wi-Fi network."
+
+
+def use_bluetooth() -> tuple[bool, str]:
+    if hotspot_status()["active"]:
+        ok, msg = hotspot_disable()
+        if not ok:
+            return False, msg
+    serial = link_state().get("serial")
+    LINK_STATE_FILE.unlink(missing_ok=True)
+    if serial:
+        _adb(serial, "disconnect", serial, timeout=5)
+    return True, "Using Bluetooth."
+
+
+def keep_wifi_link() -> None:
+    """Reconnect the chosen Wi-Fi link after a drop, following the phone if its address changed."""
+    serial = link_state().get("serial")
+    if serial and not hotspot_status()["active"] and not adb_available(serial):
+        wifi_enable()
 
 
 def place_call(number: str) -> tuple[bool, str]:
@@ -635,7 +710,7 @@ def place_call(number: str) -> tuple[bool, str]:
         except Exception as exc:
             return False, str(exc)
     if mode == "adb":
-        serial = load_config().get("adb_serial", "192.168.44.1:5555")
+        serial = link_serial()
         try:
             res = subprocess.run(
                 [
@@ -720,7 +795,7 @@ def get_call_state() -> dict:
     # 2) Optional ADB bridge over Bluetooth PAN (fast, gives exact caller ID)
     cfg = load_config()
     if cfg.get("allow_adb_calls"):
-        serial = cfg.get("adb_serial", "192.168.44.1:5555")
+        serial = link_serial()
         try:
             res = subprocess.run(
                 [
@@ -807,13 +882,13 @@ def answer_call() -> tuple[bool, str]:
         except Exception as exc:
             return False, str(exc)
     if mode == "adb":
-        serial = load_config().get("adb_serial", "192.168.44.1:5555")
+        serial = link_serial()
         subprocess.run(
             ["adb", "-s", serial, "shell", "input", "keyevent", "KEYCODE_CALL"],
             capture_output=True,
             timeout=3,
         )
-        return True, "Sent answer signal"
+        return True, "Call answered"
     return False, "No call-control backend active (see Device tab)"
 
 
@@ -833,7 +908,7 @@ def hangup_call() -> tuple[bool, str]:
         except Exception as exc:
             return False, str(exc)
     if mode == "adb":
-        serial = load_config().get("adb_serial", "192.168.44.1:5555")
+        serial = link_serial()
         subprocess.run(
             ["adb", "-s", serial, "shell", "input", "keyevent", "KEYCODE_ENDCALL"],
             capture_output=True,
@@ -883,7 +958,7 @@ def _tether(serial: str, *args: str) -> subprocess.CompletedProcess:
 
 def keepalive(action: str) -> tuple[bool, str]:
     """start|stop|status the on-phone loop that keeps Bluetooth tethering on (until the phone reboots)."""
-    serial = load_config().get("adb_serial", "192.168.44.1:5555")
+    serial = link_serial()
     if action == "start" and not install_phone_helper(serial):
         return False, "Phone link not reachable."
     r = _adb(serial, "shell", f"sh {PHONE_DIR}/phonedock-keepalive.sh {action}")
@@ -1009,8 +1084,7 @@ def hotspot_disable() -> tuple[bool, str]:
 def launch_scrcpy() -> tuple[bool, str]:
     scrcpy_bin = Path.home() / ".local" / "bin" / "scrcpy"
     cmd = [str(scrcpy_bin)] if scrcpy_bin.exists() else ["scrcpy"]
-    hs = hotspot_status()
-    serial = hs.get("serial") or load_config().get("adb_serial", "")
+    serial = link_serial()
     if serial and adb_available(serial):
         cmd += ["-s", serial]
     try:
