@@ -4,6 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 need=(); for c in python3 adb bluetoothctl nmcli notify-send; do command -v $c >/dev/null || need+=("$c"); done
 python3 -c 'import PyQt6, dbus' 2>/dev/null || need+=("python3-pyqt6 python3-dbus")
+python3 -c 'import cryptography, secretstorage' 2>/dev/null || need+=("python3-cryptography python3-secretstorage")
 [ ${#need[@]} = 0 ] || { echo "Missing: ${need[*]}"; exit 1; }
 APP="$HOME/.local/share/phone-car"; BIN="$HOME/.local/bin"; UNITS="$HOME/.config/systemd/user"; CONF="$HOME/.config/phone-car"
 mkdir -p "$APP/phone" "$BIN" "$UNITS" "$HOME/.local/share/applications"; mkdir -p -m 700 "$CONF"; chmod 700 "$CONF"

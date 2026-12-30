@@ -4,12 +4,15 @@ from __future__ import annotations
 import json
 import os
 import re
+import socket
+import struct
 import subprocess
 import tempfile
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+import vault
 from vcards import (
     CallEntry,
     Contact,
@@ -26,6 +29,11 @@ CALL_SOCK_PATH = f"/run/user/{os.getuid()}/phone-car-call.sock"
 CALL_STATE_FILE = Path(f"/run/user/{os.getuid()}/phone-car-call.json")
 HOTSPOT_STATE_FILE = Path(f"/run/user/{os.getuid()}/phone-car-hotspot.json")
 LINK_STATE_FILE = Path(f"/run/user/{os.getuid()}/phone-car-link.json")
+WIFI_LINK_FILE = CACHE_DIR / "phone-wifi-link"
+CONTACTS_FILE = CACHE_DIR / "contacts.enc"
+CALLS_FILE = CACHE_DIR / "calls.enc"
+MESSAGES_FILE = CACHE_DIR / "messages.enc"
+BATTERY_FILE = Path(f"/run/user/{os.getuid()}/phone-car-battery.json")
 BAR_LABEL_FILE = Path(f"/run/user/{os.getuid()}/phone-car-bar.txt")
 
 _adb_cache: tuple[float, str] = (0.0, "")
@@ -95,12 +103,10 @@ def _ensure_cache() -> None:
     os.chmod(CACHE_DIR, 0o700)
 
 
-def _write_private(path: Path, text: str) -> None:
-    tmp = path.with_suffix(".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(text)
-    tmp.replace(path)
+def protect_saved_data() -> None:
+    """Encrypt anything an older version left readable."""
+    for name, target in (("contacts.vcf", CONTACTS_FILE), ("calls.vcf", CALLS_FILE), ("messages.json", MESSAGES_FILE)):
+        vault.absorb(CACHE_DIR / name, target)
 
 
 class _ObexLock:
@@ -147,6 +153,45 @@ def _is_phone_props(props: dict) -> bool:
     return bool(uuids & PHONE_UUIDS)
 
 
+def parse_battery(text: str) -> int | None:
+    """Exact level from `dumpsys battery`."""
+    level = re.search(r"^\s*level:\s*(\d+)", text, re.M)
+    scale = re.search(r"^\s*scale:\s*(\d+)", text, re.M)
+    if not level:
+        return None
+    pct = round(int(level[1]) * 100 / (int(scale[1]) if scale and int(scale[1]) else 100))
+    return pct if 0 <= pct <= 100 else None
+
+
+def refresh_battery() -> bool:
+    """Save the phone's exact level. Bluetooth itself only reports steps of about 20%."""
+    serial = link_serial()
+    if not adb_available(serial):
+        return False
+    connected = list_phones(connected_only=True)
+    if len(connected) > 1:
+        return False  # cannot tell which phone the link belongs to
+    try:
+        pct = parse_battery(_adb(serial, "shell", "dumpsys", "battery", timeout=5).stdout)
+    except Exception:
+        return False
+    if pct is None:
+        return False
+    tmp = BATTERY_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"address": connected[0].address if connected else "", "level": pct, "time": time.time()}))
+    tmp.replace(BATTERY_FILE)
+    return True
+
+
+def exact_battery(address: str) -> int | None:
+    """The saved exact level for this phone, unless it is too old to trust."""
+    try:
+        d = json.loads(BATTERY_FILE.read_text())
+        return d["level"] if d["address"] == address and 0 <= time.time() - d["time"] < 180 else None
+    except Exception:
+        return None
+
+
 def list_phones(connected_only: bool = False) -> list[PhoneDevice]:
     """Enumerate paired (or connected) Bluetooth phones from BlueZ."""
     try:
@@ -182,6 +227,9 @@ def list_phones(connected_only: bool = False) -> list[PhoneDevice]:
                 batt_val = int(ifaces["org.bluez.Battery1"]["Percentage"])
             except Exception:
                 batt_val = None
+        if connected:
+            exact = exact_battery(str(dev.get("Address", "")))
+            batt_val = batt_val if exact is None else exact
 
         mc = ifaces.get("org.bluez.MediaControl1", {})
         net = ifaces.get("org.bluez.Network1", {})
@@ -365,8 +413,8 @@ def sync_pbap(
 ) -> tuple[bool, str, str]:
     """Pull vCard data ('pb' contacts or 'cch' call history) over standard OBEX PBAP."""
     _ensure_cache()
-    cache_file = CACHE_DIR / ("contacts.vcf" if kind == "pb" else "calls.vcf")
-    tmp_file = CACHE_DIR / f".{kind}.tmp.vcf"
+    cache_file = CONTACTS_FILE if kind == "pb" else CALLS_FILE
+    tmp_file = vault.RUNTIME / f"phone-car-{kind}.tmp.vcf"
     if tmp_file.exists():
         tmp_file.unlink()
     sess = None
@@ -395,7 +443,8 @@ def sync_pbap(
                 "Waiting for phone permission (tap Allow for Contacts/Call history on your phone).",
                 str(cache_file),
             )
-        tmp_file.replace(cache_file)
+        if not vault.save(cache_file, tmp_file.read_bytes()):
+            return False, "Your login keyring is locked, so nothing was saved.", str(cache_file)
         return True, "Synced over Bluetooth PBAP", str(cache_file)
     except Exception as exc:
         msg = str(exc)
@@ -403,6 +452,7 @@ def sync_pbap(
             msg = "Phone didn't reply in time — unlock it and allow Bluetooth Contacts access."
         return False, msg, str(cache_file)
     finally:
+        tmp_file.unlink(missing_ok=True)
         if sess and client:
             try:
                 client.RemoveSession(sess)
@@ -411,31 +461,31 @@ def sync_pbap(
 
 
 def load_cached_contacts() -> list[Contact]:
-    f = CACHE_DIR / "contacts.vcf"
-    if not f.exists():
+    data = vault.load(CONTACTS_FILE)
+    if not data:
         return []
     try:
-        return parse_contacts(f.read_text("utf-8", "replace"))
+        return parse_contacts(data.decode("utf-8", "replace"))
     except Exception:
         return []
 
 
 def load_cached_calls() -> list[CallEntry]:
-    f = CACHE_DIR / "calls.vcf"
-    if not f.exists():
+    data = vault.load(CALLS_FILE)
+    if not data:
         return []
     try:
-        return parse_calls(f.read_text("utf-8", "replace"))
+        return parse_calls(data.decode("utf-8", "replace"))
     except Exception:
         return []
 
 
 def load_cached_messages() -> list[SmsMessage]:
-    f = CACHE_DIR / "messages.json"
-    if not f.exists():
+    data = vault.load(MESSAGES_FILE)
+    if not data:
         return []
     try:
-        raw = json.loads(f.read_text("utf-8"))
+        raw = json.loads(data)
         return [SmsMessage(**item) for item in raw]
     except Exception:
         return []
@@ -455,7 +505,6 @@ def sync_map_messages(
 ) -> tuple[bool, str, list[SmsMessage]]:
     """List & fetch SMS messages over standard OBEX MAP (non-blocking thread caller expected)."""
     _ensure_cache()
-    cache_file = CACHE_DIR / "messages.json"
     sess = None
     client = None
     try:
@@ -496,7 +545,7 @@ def sync_map_messages(
                     bus.get_object("org.bluez.obex", obj_path),
                     "org.bluez.obex.Message1",
                 )
-                with tempfile.NamedTemporaryFile(delete=False) as tf:
+                with tempfile.NamedTemporaryFile(delete=False, dir=vault.RUNTIME) as tf:
                     tmp_path = Path(tf.name)
                 tr_path, _ = msg_if.Get(str(tmp_path), True, timeout=5)
                 if _wait_obex_transfer(bus, str(tr_path), tmp_path, timeout_s=4.0):
@@ -520,7 +569,7 @@ def sync_map_messages(
                 )
             )
         msgs.sort(key=lambda m: m.timestamp, reverse=True)
-        _write_private(cache_file, json.dumps([asdict(m) for m in msgs]))
+        vault.save(MESSAGES_FILE, json.dumps([asdict(m) for m in msgs]).encode())
         return True, f"Synced {len(msgs)} messages over Bluetooth MAP", msgs
     except Exception as exc:
         msg = str(exc)
@@ -559,7 +608,7 @@ def send_sms_map(address: str, recipient: str, text: str) -> tuple[bool, str]:
         ma.SetFolder("telecom", timeout=5)
         ma.SetFolder("msg", timeout=5)
         with tempfile.NamedTemporaryFile(
-            mode="w", suffix=".bmsg", delete=False, encoding="utf-8"
+            mode="w", suffix=".bmsg", delete=False, encoding="utf-8", dir=vault.RUNTIME
         ) as tf:
             tf.write(build_bmessage(recipient, text))
             tmp_path = Path(tf.name)
@@ -645,29 +694,102 @@ def _phone_wifi_ip() -> str:
         return ""
 
 
-def wifi_enable() -> tuple[bool, str]:
-    """Talk to the phone through the Wi-Fi network both devices are already on."""
+def _adb_packet(cmd: bytes, arg0: int, arg1: int, data: bytes) -> bytes:
+    n = int.from_bytes(cmd, "little")
+    return struct.pack("<6I", n, arg0, arg1, len(data), sum(data), n ^ 0xFFFFFFFF) + data
+
+
+def offers_encryption(ip: str, port: int, timeout: float = 4) -> bool:
+    """True if this debug port insists on TLS (Android's Wireless debugging) rather than plain adb."""
+    try:
+        with socket.create_connection((ip, port), timeout=timeout) as s:
+            s.sendall(_adb_packet(b"CNXN", 0x01000001, 1 << 20, b"host::features=shell_v2\0"))
+            return s.recv(4) == b"STLS"
+    except OSError:
+        return False
+
+
+def _find_encrypted_port(ip: str) -> int:
+    """The port changes each time Wireless debugging starts, so look at what the phone listens on."""
+    bt = load_config().get("adb_serial", "192.168.44.1:5555")
+    ports = {int(p) for p in re.findall(r"\*:(\d+)\s", _adb(bt, "shell", "ss -ltn", timeout=5).stdout)}
+    return next((p for p in sorted(ports - {53, 5555}, reverse=True) if offers_encryption(ip, p)), 0)
+
+
+_asked_network = ""
+
+
+def _wireless_debugging(wait: float) -> bool:
+    """Switch Wireless debugging on over Bluetooth. On a new Wi-Fi box the phone asks the user first."""
+    global _asked_network
+    bt = load_config().get("adb_serial", "192.168.44.1:5555")
+    get = "settings get global adb_wifi_enabled; cmd wifi status | grep -m1 -oE 'BSSID: [0-9a-f:]+'"
+    out = _adb(bt, "shell", get, timeout=6).stdout.split("\n")
+    if out[0].strip() == "1":
+        return True
+    network = out[1].strip() if len(out) > 1 else ""
+    if not wait and network and network == _asked_network:
+        return False  # already asked here and not allowed: do not nag every 30 seconds
+    _asked_network = network
+    _adb(bt, "shell", "settings", "put", "global", "adb_wifi_enabled", "1", timeout=6)
+    end = time.monotonic() + max(wait, 2)
+    while time.monotonic() < end:
+        time.sleep(1)
+        if _adb(bt, "shell", "settings", "get", "global", "adb_wifi_enabled", timeout=6).stdout.strip() == "1":
+            _asked_network = ""
+            return True
+    return False
+
+
+def wifi_enable(wait: float = 30) -> tuple[bool, str]:
+    """Talk to the phone, encrypted, through the Wi-Fi network both devices are already on."""
     global _adb_cache
     if hotspot_status()["active"]:
         ok, msg = hotspot_disable()
         if not ok:
             return False, msg
         time.sleep(6)  # the phone needs a moment to rejoin its Wi-Fi
-    ip = _phone_wifi_ip()
-    if not ip:
-        return False, "The phone is not on Wi-Fi."
-    serial = f"{ip}:5555"
+    bt = load_config().get("adb_serial", "192.168.44.1:5555")
+    serial = ""
+    if adb_available(bt):
+        ip = _phone_wifi_ip()
+        if not ip:
+            return False, "The phone is not on Wi-Fi."
+        if not _wireless_debugging(wait):
+            return False, "On the phone, tick \"Always allow on this network\" and tap Allow, then try again."
+        for _ in range(4):  # it takes a moment to start listening
+            port = _find_encrypted_port(ip)
+            if port:
+                serial = f"{ip}:{port}"
+                break
+            time.sleep(1)
+    else:
+        try:
+            last = WIFI_LINK_FILE.read_text().strip()
+            ip, port = last.rsplit(":", 1)
+            if offers_encryption(ip, int(port)):
+                serial = last
+        except (OSError, ValueError):
+            pass
+        if not serial:
+            return False, "Turn on Bluetooth on the phone first. It is needed to set up the encrypted Wi-Fi link."
+    if not serial:
+        return False, "Could not reach the phone. Check that both are on the same Wi-Fi network."
     for _ in range(3):
         try:
-            subprocess.run(["adb", "connect", serial], capture_output=True, timeout=5)
+            subprocess.run(["adb", "connect", serial], capture_output=True, timeout=10)
         except subprocess.TimeoutExpired:
             pass
         if _adb(serial, "get-state", timeout=4).stdout.strip() == "device":
+            old = link_state().get("serial")
             LINK_STATE_FILE.write_text(json.dumps({"serial": serial}))
+            WIFI_LINK_FILE.write_text(serial)
+            if old and old != serial:
+                _adb(old, "disconnect", old, timeout=5)
             _adb_cache = (0.0, "")
-            return True, "Connected over the same Wi-Fi. No mobile data used."
+            return True, "Connected over the same Wi-Fi, encrypted. No mobile data used."
         time.sleep(1.5)
-    return False, "Could not reach the phone. Check that both are on the same Wi-Fi network."
+    return False, "The phone refused the encrypted link. Turn Wireless debugging off and on in Developer options."
 
 
 def use_bluetooth() -> tuple[bool, str]:
@@ -679,14 +801,25 @@ def use_bluetooth() -> tuple[bool, str]:
     LINK_STATE_FILE.unlink(missing_ok=True)
     if serial:
         _adb(serial, "disconnect", serial, timeout=5)
+        bt = load_config().get("adb_serial", "192.168.44.1:5555")
+        _adb(bt, "shell", "settings", "put", "global", "adb_wifi_enabled", "0", timeout=6)
     return True, "Using Bluetooth."
 
 
 def keep_wifi_link() -> None:
     """Reconnect the chosen Wi-Fi link after a drop, following the phone if its address changed."""
     serial = link_state().get("serial")
-    if serial and not hotspot_status()["active"] and not adb_available(serial):
-        wifi_enable()
+    if not serial or hotspot_status()["active"]:
+        return
+    if adb_available(serial):
+        # After a drop adb can keep listing a dead connection as "device".
+        if _adb(serial, "shell", "echo ok", timeout=6).stdout.strip() == "ok":
+            return
+        try:
+            subprocess.run(["adb", "disconnect", serial], capture_output=True, timeout=4)
+        except Exception:
+            pass
+    wifi_enable(wait=0)
 
 
 def place_call(number: str) -> tuple[bool, str]:
@@ -1081,12 +1214,219 @@ def hotspot_disable() -> tuple[bool, str]:
     return restored, "Hotspot off." + (f" Back on {prev}." if prev and restored else "" if restored else f" Could not rejoin {prev}.")
 
 
+# ---- Call sound devices ----
+
+EARBUD_FILE = Path(f"/run/user/{os.getuid()}/phone-car-earbuds.json")
+CALL_STREAM_APP = "PhoneDockCall"  # client name of our own call streams
+
+
+def _pactl_list(kind: str) -> list[dict]:
+    try:
+        out = subprocess.run(["pactl", "-f", "json", "list", kind], capture_output=True, text=True, timeout=3,
+                             env={**os.environ, "LC_ALL": "C"}).stdout
+        return json.loads(out)
+    except Exception:
+        return []
+
+
+def _device_choices(devices: list[dict]) -> list[dict]:
+    """One entry per usable jack or device. Speakers and earphones are ports of the same sound card."""
+    res = []
+    for d in devices:
+        if d["name"].endswith(".monitor") or d.get("properties", {}).get("device.class") == "monitor":
+            continue
+        ports = [p for p in d.get("ports", []) if p.get("availability") != "not available"]
+        for p in ports or [None]:
+            label = d["description"]
+            if p:
+                built_in = d["name"].startswith("alsa_") and ".pci-" in d["name"]
+                label = p["description"] if built_in else f"{d['description']} ({p['description']})" if len(ports) > 1 else label
+            bt = re.match(r"bluez_\w+\.((?:\w\w_){5}\w\w)", d["name"])  # same id in music and call mode
+            res.append({"id": f"bluez:{bt[1]}" if bt else f"{d['name']}|{p['name'] if p else ''}", "label": label, "device": d["name"], "index": d.get("index"),
+                        "port": p["name"] if p else "", "current": not p or d.get("active_port") == p["name"]})
+    return res
+
+
+def _earbud_cards() -> dict[str, dict]:
+    """Bluetooth headsets by address, with their call profile. The phone itself has none."""
+    res = {}
+    for c in _pactl_list("cards"):
+        m = re.match(r"bluez_card\.(\w+)", c.get("name", ""))
+        calls = [k for k, v in c.get("profiles", {}).items() if k.startswith("headset-head-unit") and v.get("available", True)]
+        if m and calls:
+            res[m[1]] = {"card": c["name"], "label": c.get("properties", {}).get("device.description", "Headset"),
+                         "active": c.get("active_profile", ""), "call": sorted(calls, key=len)[0]}
+    return res
+
+
+def _with_sleeping_earbuds(choices: list[dict], cards: dict[str, dict]) -> list[dict]:
+    """In music mode (or off) a headset has no microphone or sound device yet; list it anyway."""
+    have = {c["id"] for c in choices}
+    return choices + [{"id": f"bluez:{a}", "label": c["label"], "device": "", "index": None, "port": "", "current": False}
+                      for a, c in cards.items() if f"bluez:{a}" not in have]
+
+
+def end_call_audio() -> None:
+    """Give earbuds their music quality back after a call."""
+    try:
+        cards = json.loads(EARBUD_FILE.read_text())
+        EARBUD_FILE.unlink()
+    except Exception:
+        return
+    for card, profile in cards.items():
+        subprocess.run(["pactl", "set-card-profile", card, profile], capture_output=True, timeout=5)
+
+
+def _pick(choices: list[dict], saved: str, default: str) -> dict | None:
+    """The saved device if it is plugged in, else what the computer uses now."""
+    for test in (lambda c: c["id"] == saved, lambda c: c["device"] == default and c["current"], lambda c: c["current"]):
+        for c in choices:
+            if test(c):
+                return c
+    return choices[0] if choices else None
+
+
+def _is_call_stream(stream: dict) -> bool:
+    p = stream.get("properties", {})
+    return p.get("application.name") == CALL_STREAM_APP or str(p.get("node.name", "")).startswith("bluez_")
+
+
+def call_audio(apply: bool = False) -> dict:
+    """Devices for calls and the chosen one. With apply, move call sound (and nothing else) to it."""
+    cfg = load_config()
+    try:
+        info = json.loads(subprocess.run(["pactl", "-f", "json", "info"], capture_output=True, text=True, timeout=3).stdout)
+    except Exception:
+        info = {}
+    res = {}
+    cards = _earbud_cards()
+    if apply:
+        for a, c in cards.items():
+            if f"bluez:{a}" in (cfg.get("call_input"), cfg.get("call_output")) and not c["active"].startswith("headset-head-unit"):
+                before = c["active"] if c["active"] != "off" else "a2dp-sink"
+                EARBUD_FILE.write_text(json.dumps({c["card"]: before}))
+                subprocess.run(["pactl", "set-card-profile", c["card"], c["call"]], capture_output=True, timeout=5)
+                time.sleep(1)
+    for key, kind, streams, default in (("output", "sinks", "sink-inputs", "default_sink_name"),
+                                        ("input", "sources", "source-outputs", "default_source_name")):
+        choices = _with_sleeping_earbuds(_device_choices(_pactl_list(kind)), cards)
+        saved = cfg.get(f"call_{key}", "")
+        chosen = _pick(choices, saved, info.get(default, ""))
+        res[key] = {"choices": choices, "chosen": chosen["id"] if chosen else ""}
+        if not apply or not chosen or not chosen["device"] or chosen["id"] != saved:
+            continue
+        one = kind[:-1]
+        calls = [s for s in _pactl_list(streams) if _is_call_stream(s)]
+        if calls and chosen["port"] and not chosen["current"]:
+            subprocess.run(["pactl", f"set-{one}-port", chosen["device"], chosen["port"]], capture_output=True, timeout=3)
+        for s in calls:
+            if s.get(one) != chosen["index"]:
+                subprocess.run(["pactl", f"move-{streams[:-1]}", str(s["index"]), chosen["device"]], capture_output=True, timeout=3)
+    return res
+
+
+def set_call_device(key: str, choice: str) -> None:
+    """key: output | input. Remembered for later calls."""
+    cfg = load_config()
+    cfg[f"call_{key}"] = choice
+    save_config(cfg)
+
+
+WIFI_AUDIO_FILE = Path(f"/run/user/{os.getuid()}/phone-car-audio.json")
+
+
+def _cmdline(pid: int) -> list[str]:
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace").split("\0")
+    except OSError:
+        return []
+
+
+def _is_audio_stream(args: list[str]) -> bool:
+    return bool(args) and args[0].endswith("scrcpy") and "--no-video" in args
+
+
+def wifi_audio_wanted() -> bool:
+    return WIFI_AUDIO_FILE.exists()
+
+
+def wifi_audio_pid() -> int:
+    """Process playing the phone's sound over Wi-Fi, or 0."""
+    try:
+        pid = int(json.loads(WIFI_AUDIO_FILE.read_text())["pid"])
+    except Exception:
+        return 0
+    return pid if _is_audio_stream(_cmdline(pid)) else 0
+
+
+def _mirror_running(serial: str) -> bool:
+    for p in Path("/proc").iterdir():
+        if p.name.isdigit():
+            a = _cmdline(int(p.name))
+            if a and a[0].endswith("scrcpy") and serial in a and not {"--no-video", "--no-audio"} & set(a):
+                return True
+    return False
+
+
+def wifi_audio_start() -> tuple[bool, str]:
+    """Play the phone's sound on this computer without Bluetooth."""
+    if wifi_audio_pid():
+        return True, "Phone audio is already playing over Wi-Fi"
+    serial = link_serial()
+    if link_mode() == "bluetooth" or serial.startswith("192.168.44.") or not adb_available(serial):
+        return False, "Choose Same Wi-Fi or Phone hotspot first"
+    if _mirror_running(serial):
+        return False, "Screen mirroring is already playing the phone's audio"
+    base = Path.home() / ".local" / "opt" / "scrcpy"
+    env = dict(os.environ)
+    if (base / "bin" / "scrcpy").exists():
+        exe = str(base / "bin" / "scrcpy")
+        env["LD_LIBRARY_PATH"] = str(base / "lib")
+        env["SCRCPY_SERVER_PATH"] = str(base / "share" / "scrcpy" / "scrcpy-server")
+    else:
+        exe = "scrcpy"
+    try:
+        # The buffer trades a little delay for fewer gaps on weak Wi-Fi.
+        proc = subprocess.Popen(
+            [exe, "-s", serial, "--no-video", "--no-window", "--no-control", "--require-audio", "--audio-buffer=200"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True, env=env,
+        )
+    except OSError as exc:
+        return False, f"Could not start audio: {exc}"
+    try:
+        proc.wait(timeout=4)
+        return False, "The phone did not send audio. Unlock it and try again"
+    except subprocess.TimeoutExpired:
+        WIFI_AUDIO_FILE.write_text(json.dumps({"pid": proc.pid}))
+        return True, "Phone audio is playing on this computer over Wi-Fi"
+
+
+def wifi_audio_stop() -> tuple[bool, str]:
+    pid = wifi_audio_pid()
+    WIFI_AUDIO_FILE.unlink(missing_ok=True)
+    if pid:
+        try:
+            os.kill(pid, 15)
+        except ProcessLookupError:
+            pass
+    return True, "Phone audio is back on the phone"
+
+
+def keep_wifi_audio() -> None:
+    """Restart the audio stream after a Wi-Fi drop, until the user turns it off."""
+    if wifi_audio_wanted() and not wifi_audio_pid():
+        wifi_audio_start()
+
+
 def launch_scrcpy() -> tuple[bool, str]:
     scrcpy_bin = Path.home() / ".local" / "bin" / "scrcpy"
     cmd = [str(scrcpy_bin)] if scrcpy_bin.exists() else ["scrcpy"]
     serial = link_serial()
     if serial and adb_available(serial):
         cmd += ["-s", serial]
+    if wifi_audio_pid():  # sound is already playing through the audio-only stream
+        cmd.append("--no-audio")
     try:
         subprocess.Popen(
             cmd,

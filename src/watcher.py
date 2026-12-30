@@ -108,6 +108,7 @@ def _message_loop() -> None:
     while True:
         try:
             _sync_now.clear()
+            backend.protect_saved_data()
             phone = backend.active_phone()
             if phone:
                 backend.sync_map_messages(phone.address)
@@ -122,13 +123,16 @@ def _message_loop() -> None:
 def _notification_loop() -> None:
     """Mirror notifications as they appear."""
     tracker = notifications.Tracker()
-    next_link = 0.0
+    next_link = next_battery = 0.0
     while True:
         wait = 3.0
         try:
             if time.monotonic() >= next_link:
                 next_link = time.monotonic() + 30
                 backend.keep_wifi_link()
+                backend.keep_wifi_audio()
+            if time.monotonic() >= next_battery and backend.refresh_battery():
+                next_battery = time.monotonic() + 30
             cfg = backend.load_config()
             serial = backend.link_serial()
             got_sms = False
@@ -151,6 +155,16 @@ def _notification_loop() -> None:
         time.sleep(wait)
 
 
+def _reachable_phone():
+    """The Bluetooth phone, or a stand-in when it is only reachable over Wi-Fi or hotspot."""
+    phone = backend.active_phone()
+    if phone or backend.link_mode() == "bluetooth" or not backend.adb_available(backend.link_serial()):
+        return phone
+    known = backend.list_phones(connected_only=False)
+    return backend.PhoneDevice(path="", address="", name=known[0].name if known else "Phone", connected=True,
+                               battery=backend.exact_battery(""))
+
+
 def main() -> int:
     threading.Thread(target=_notification_loop, daemon=True).start()
     threading.Thread(target=_message_loop, daemon=True).start()
@@ -158,8 +172,9 @@ def main() -> int:
     last_state = "idle"
     last_number = ""
     last_name = ""
+    last_seen = 0.0
     while True:
-        phone = backend.active_phone()
+        phone = _reachable_phone()
         if not phone:
             idle_info = {"state": "idle", "number": "", "name": "", "source": "none"}
             _write_bar_label(None, idle_info, accent, sep_color)
@@ -173,6 +188,11 @@ def main() -> int:
             continue
 
         info = backend.get_call_state()
+        if info.get("source") != "none":
+            last_seen = time.monotonic()
+        elif last_state != "idle" and time.monotonic() - last_seen < 12:
+            time.sleep(0.5)  # one missed answer on weak Wi-Fi does not mean the call ended
+            continue
         st = info.get("state", "idle")
         num = info.get("number", "")
         name = info.get("name", "")

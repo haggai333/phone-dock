@@ -113,6 +113,7 @@ class DashboardWindow(QMainWindow):
         self._mtimes: dict = {}
         self._nav_buttons: dict[str, QPushButton] = {}
         self._link_btns: list[tuple[str, QPushButton]] = []
+        self._audio_btns: list[QPushButton] = []
         self._columns: list[QBoxLayout] = []  # side by side when wide, stacked when narrow
         self._link_busy = False
 
@@ -268,11 +269,41 @@ class DashboardWindow(QMainWindow):
         lay.addWidget(lst, stretch=1)
         return card, lst
 
+    def _audio_button(self) -> QPushButton:
+        b = QPushButton("󰓃  Wi-Fi audio")
+        b.setObjectName("linkBtn")
+        b.setToolTip("Play the phone's sound here without Bluetooth. Phone calls are not included")
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        b.clicked.connect(self._toggle_wifi_audio)
+        self._audio_btns.append(b)
+        return b
+
+    def _show_audio(self, on: bool) -> None:
+        for b in self._audio_btns:
+            if bool(b.property("active")) != on:
+                b.setProperty("active", on)
+                b.style().unpolish(b)
+                b.style().polish(b)
+
+    def _toggle_wifi_audio(self) -> None:
+        stop = backend.wifi_audio_wanted()
+        for b in self._audio_btns:
+            b.setEnabled(False)
+
+        def _done(res):
+            for b in self._audio_btns:
+                b.setEnabled(True)
+            for ban in (self.home_banner, self.dev_banner):
+                ban.show_msg(res[1], ok=res[0])
+            self._show_audio(backend.wifi_audio_wanted())
+
+        self._spawn(backend.wifi_audio_stop if stop else backend.wifi_audio_start, _done)
+
     def _link_buttons(self) -> FlowLayout:
         row = FlowLayout()
         for mode, text, tip in (
             ("bluetooth", "󰂯  Bluetooth", "Works anywhere, slowest"),
-            ("wifi", "󰖩  Same Wi-Fi", "Fast, no mobile data. Both devices must be on one network"),
+            ("wifi", "󰖩  Same Wi-Fi", "Encrypted, fast, no mobile data. Both devices must be on one network"),
             ("hotspot", "󰐻  Phone hotspot", "Fast. This computer joins the phone and uses its mobile data"),
         ):
             b = QPushButton(text)
@@ -299,6 +330,7 @@ class DashboardWindow(QMainWindow):
         mirror.setCursor(Qt.CursorShape.PointingHandCursor)
         mirror.clicked.connect(self._launch_scrcpy)
         link.addWidget(mirror)
+        link.addWidget(self._audio_button())
         lay.addLayout(link)
 
         self.home_media = NowPlayingCard()
@@ -673,6 +705,7 @@ class DashboardWindow(QMainWindow):
         mirror.setObjectName("actionBtn")
         mirror.clicked.connect(self._launch_scrcpy)
         btns.addWidget(rc_audio)
+        btns.addWidget(self._audio_button())
         btns.addWidget(disc)
         btns.addWidget(mirror)
         il.addLayout(btns)
@@ -779,6 +812,7 @@ class DashboardWindow(QMainWindow):
             QApplication.instance().setStyleSheet(build_stylesheet(palette))
         if not self._link_busy:
             self._show_link(link)
+        self._show_audio(backend.wifi_audio_wanted())
         active = next((p for p in phones if p.connected), None)
         self._phone = active
 
@@ -1015,7 +1049,7 @@ class DashboardWindow(QMainWindow):
         self._link_busy = True
         fn, text = {
             "bluetooth": (backend.use_bluetooth, "Switching to Bluetooth..."),
-            "wifi": (backend.wifi_enable, "Looking for the phone on this Wi-Fi..."),
+            "wifi": (backend.wifi_enable, "Connecting over Wi-Fi. If the phone asks, tick Always allow and tap Allow..."),
             "hotspot": (backend.hotspot_enable, "Turning on the phone's hotspot. This can take 30 seconds..."),
         }[mode]
         for _m, b in self._link_btns:
@@ -1117,7 +1151,7 @@ class DashboardWindow(QMainWindow):
         """Pick up what the background watcher has synced."""
         for path, reload in (
             (notifications.STORE, self._render_alerts),
-            (backend.CACHE_DIR / "messages.json", self._reload_messages),
+            (backend.MESSAGES_FILE, self._reload_messages),
         ):
             try:
                 m = path.stat().st_mtime_ns
@@ -1346,6 +1380,7 @@ class IncomingCallWindow(QWidget):
     """Phone Dock-style floating incoming/active call banner at top-center of screen."""
 
     call_ipc = pyqtSignal(str)
+    audio_ready = pyqtSignal(object)
 
     def __init__(self, state: str = "ringing", number: str = "", name: str = "", demo: bool = False) -> None:
         super().__init__()
@@ -1373,9 +1408,12 @@ class IncomingCallWindow(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.addWidget(self.shell)
 
-        row = QHBoxLayout(self.shell)
-        row.setContentsMargins(16, 14, 14, 14)
+        col = QVBoxLayout(self.shell)
+        col.setContentsMargins(16, 14, 14, 14)
+        col.setSpacing(12)
+        row = QHBoxLayout()
         row.setSpacing(14)
+        col.addLayout(row)
 
         self.avatar = QLabel("󰏲")
         self.avatar.setObjectName("art")
@@ -1424,6 +1462,20 @@ class IncomingCallWindow(QWidget):
 
         row.addLayout(btns)
 
+        self._audio_rows: dict[str, QVBoxLayout] = {}
+        self._audio_shown: dict[str, tuple] = {}
+        self._audio_busy = False
+        for key, text in (("output", "Hear on"), ("input", "Speak into")):
+            box = QVBoxLayout()
+            box.setSpacing(4)
+            lbl = QLabel(text)
+            lbl.setObjectName("muted")
+            box.addWidget(lbl)
+            col.addLayout(box)
+            self._audio_rows[key] = box
+        self.audio_ready.connect(self._show_audio)
+        self._show_audio(backend.call_audio())
+
         self._pulse = False
         self._pulse_timer = QTimer(self)
         self._pulse_timer.timeout.connect(self._tick)
@@ -1435,6 +1487,56 @@ class IncomingCallWindow(QWidget):
 
         self.call_ipc.connect(self._handle_ipc)
         self._start_ipc_server()
+
+    def _show_audio(self, res: dict) -> None:
+        self._audio_busy = False
+        for key, box in self._audio_rows.items():
+            choices, chosen = res[key]["choices"], res[key]["chosen"]
+            state = (chosen, tuple(c["id"] for c in choices))
+            if self._audio_shown.get(key) == state:
+                continue
+            self._audio_shown[key] = state
+            while box.count() > 1:
+                box.takeAt(1).widget().deleteLater()
+            for c in choices:
+                b = QPushButton(("󰄬  " if c["id"] == chosen else "   ") + c["label"])
+                b.setObjectName("linkBtn")
+                b.setProperty("active", c["id"] == chosen)
+                b.setCursor(Qt.CursorShape.PointingHandCursor)
+                b.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+                b.setStyleSheet("text-align: left;")
+                b.setToolTip(c["label"])
+                b.clicked.connect(lambda _c=False, k=key, i=c["id"]: self._choose_audio(k, i))
+                box.addWidget(b)
+            if not choices:
+                none = QLabel("No device found")
+                none.setObjectName("muted")
+                box.addWidget(none)
+            QTimer.singleShot(0, self._fit)
+
+    def _fit(self) -> None:
+        self.adjustSize()
+        self._position_top_center()
+
+    def _choose_audio(self, key: str, choice: str) -> None:
+        backend.set_call_device(key, choice)
+        self._audio_busy = False
+        self._sync_audio()
+
+    def _sync_audio(self) -> None:
+        """Follow plugged-in devices and keep the call on the chosen ones."""
+        if self._audio_busy:
+            return
+        self._audio_busy = True
+        apply = not self._demo and self._state == "active"
+
+        def _work():
+            try:
+                self.audio_ready.emit(backend.call_audio(apply))
+            except RuntimeError:  # window already closed
+                pass
+
+        threading.Thread(target=_work, daemon=True).start()
 
     def _position_top_center(self) -> None:
         screen = QGuiApplication.primaryScreen()
@@ -1477,6 +1579,7 @@ class IncomingCallWindow(QWidget):
 
     def _tick(self) -> None:
         self._pulse = not self._pulse
+        self._sync_audio()
         if self._state == "ringing":
             self._mark()
         else:
@@ -1535,11 +1638,14 @@ class IncomingCallWindow(QWidget):
                 self.apply_state(parts[1], parts[2], parts[3])
 
     def closeEvent(self, event) -> None:
+        self._pulse_timer.stop()
         try:
             if os.path.exists(backend.CALL_SOCK_PATH):
                 os.unlink(backend.CALL_SOCK_PATH)
         except OSError:
             pass
+        if not self._demo:
+            backend.end_call_audio()
         super().closeEvent(event)
 
 
