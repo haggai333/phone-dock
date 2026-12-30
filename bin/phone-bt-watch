@@ -50,7 +50,7 @@ while true; do
     else
       TICK=$((TICK + 1))
       # periodically re-ensure PAN/ADB if something dropped
-      if [ $((TICK % 6)) -eq 0 ]; then
+      if [ $((TICK % 6)) -eq 0 ] || ! ip -4 -br addr | grep -q "${PHONE_IP%.*}\."; then
         bring_up
       fi
     fi
