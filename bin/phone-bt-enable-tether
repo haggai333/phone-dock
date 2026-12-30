@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# If the phone is reachable over USB ADB and unlocked, turn on
+# Settings > Hotspot & tethering > Bluetooth tethering via UI automation.
+USB_SERIAL="ZY22K6DN3F"
+A=(adb -s "$USB_SERIAL")
+UI_XML="/sdcard/ui_phone_teth.xml"
+log() { echo "[$(date +%H:%M:%S)] $*"; }
+
+"${A[@]}" get-state 2>/dev/null | grep -q '^device$' || { log "tether-helper: no USB adb"; exit 1; }
+
+# Don't fight the secure lock screen.
+if "${A[@]}" shell 'dumpsys window 2>/dev/null' | grep -q 'mDreamingLockscreen=true'; then
+  log "tether-helper: phone is locked (unlock to re-enable Bluetooth tethering)"
+  exit 4
+fi
+
+dump_ui() {
+  "${A[@]}" shell "uiautomator dump $UI_XML >/dev/null 2>&1; cat $UI_XML" 2>/dev/null
+}
+
+# Returns: "on", "off X Y" (tap coordinates), or "missing".
+parse_state() {
+  python3 - "$1" <<'PY'
+import re, sys
+s = sys.argv[1]
+nodes = []
+for m in re.finditer(r'<node ([^>]*?)/?>', s):
+    a = m.group(1)
+    def g(k):
+        mm = re.search(k + r'="([^"]*)"', a)
+        return mm.group(1) if mm else ''
+    nodes.append({
+        'text': g('text'), 'cls': g('class'), 'click': g('clickable'),
+        'checked': g('checked'), 'bounds': g('bounds')
+    })
+# Locate the Bluetooth tethering title and the clickable row containing it
+# (the row is the first clickable ancestor; here the dump is flat, so find
+# the clickable node whose bounds enclose the title bounds).
+title = next((n for n in nodes if n['text'] == 'Bluetooth tethering'), None)
+if not title:
+    print('missing'); sys.exit(0)
+def nums(b):
+    v = list(map(int, re.findall(r'\d+', b)))
+    return v if len(v) == 4 else [0,0,0,0]
+tx0, ty0, tx1, ty1 = nums(title['bounds'])
+row = None
+for n in nodes:
+    if n['click'] == 'true':
+        x0, y0, x1, y1 = nums(n['bounds'])
+        if x0 <= tx0 and x1 >= tx1 and y0 <= ty0 and y1 >= ty1:
+            row = n; break
+if not row:
+    print('missing'); sys.exit(0)
+rx0, ry0, rx1, ry1 = nums(row['bounds'])
+# Switch within the row: checkable node inside row bounds
+sw = None
+for n in nodes:
+    if n['cls'].endswith('Switch') and nums(n['bounds'])[0] >= rx0 and nums(n['bounds'])[2] <= rx1:
+        x0, y0, x1, y1 = nums(n['bounds'])
+        if y0 >= ry0 and y1 <= ry1:
+            sw = n; break
+if sw and sw['checked'] == 'true':
+    print('on')
+else:
+    print('off', (rx0 + rx1)//2, (ry0 + ry1)//2)
+PY
+}
+
+"${A[@]}" shell 'am start -a android.settings.TETHER_SETTINGS >/dev/null 2>&1'
+sleep 1.2
+XML="$(dump_ui)"
+STATE="$(parse_state "$XML")"
+for _ in 1 2 3; do
+  [ "$STATE" = "missing" ] || break
+  sleep 0.8
+  XML="$(dump_ui)"
+  STATE="$(parse_state "$XML")"
+done
+
+case "$STATE" in
+  on)
+    log "tether-helper: Bluetooth tethering already on"
+    exit 0
+    ;;
+  off\ *)
+    set -- $STATE
+    X="$2"; Y="$3"
+    "${A[@]}" shell "input tap $X $Y" >/dev/null 2>&1
+    sleep 1.5
+    STATE2="$(parse_state "$(dump_ui)")"
+    if [ "$STATE2" = "on" ]; then
+      log "tether-helper: Bluetooth tethering enabled"
+      exit 0
+    else
+      log "tether-helper: tap did not enable Bluetooth tethering (state: $STATE2)"
+      exit 5
+    fi
+    ;;
+  *)
+    log "tether-helper: Bluetooth tethering switch not found (phone locked or unexpected screen)"
+    exit 4
+    ;;
+esac

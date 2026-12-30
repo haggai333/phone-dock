@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Launcher for the CarPlay-style Bluetooth Phone Dashboard & Polybar module.
+# Commands:
+#   phone-car bar                 Polybar label (prints nothing when no phone connected)
+#   phone-car popup               Toggle the CarPlay quick-dock popup below the bar
+#   phone-car open [tab]          Open/focus the full dashboard (home|dialer|contacts|recents|messages|media|device)
+#   phone-car incoming <st> <num> <name>  Show the floating incoming/active call popup
+#   phone-car test-call [num]     Preview the incoming call popup (demo mode)
+#   phone-car watch               Run the background incoming-call watcher daemon
+#   phone-car hotspot on|off|status  Toggle opt-in 5 GHz phone hotspot for jitter-free scrcpy
+#   phone-car media <action>      AVRCP action (playpause|play|pause|next|previous|stop)
+#   phone-car status              JSON status dump
+
+set -euo pipefail
+APP_DIR="$HOME/.local/share/phone-car"
+CMD="${1:-open}"
+ARG="${2:-home}"
+
+case "$CMD" in
+    bar)
+        LABEL_FILE="${XDG_RUNTIME_DIR:-/run/user/$UID}/phone-car-bar.txt"
+        if [ -f "$LABEL_FILE" ]; then
+            cat "$LABEL_FILE"
+        fi
+        ;;
+    popup)
+        # Toggle: if popup is already open, close it; otherwise launch fresh
+        if pkill -f "phone-car/app.py popup" 2>/dev/null; then
+            exit 0
+        fi
+        sleep 0.05
+        exec python3 "$APP_DIR/app.py" popup
+        ;;
+    open|dashboard)
+        exec python3 "$APP_DIR/app.py" dashboard "$ARG"
+        ;;
+    incoming)
+        exec python3 "$APP_DIR/app.py" incoming "${2:-ringing}" "${3:-}" "${4:-}"
+        ;;
+    test-call)
+        NUM="${2:-+251983323663}"
+        NAME=$(python3 - "$APP_DIR" "$NUM" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import backend
+print(backend.lookup_contact_name(sys.argv[2]))
+PY
+)
+        exec python3 "$APP_DIR/app.py" incoming ringing "$NUM" "$NAME" --demo
+        ;;
+    watch)
+        exec python3 "$APP_DIR/watcher.py"
+        ;;
+    hotspot)
+        exec python3 - "$APP_DIR" "${2:-status}" <<'PY'
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import backend
+act = sys.argv[2]
+if act == "on":
+    ok, msg = backend.hotspot_enable()
+    print(msg)
+    sys.exit(0 if ok else 1)
+elif act == "off":
+    ok, msg = backend.hotspot_disable()
+    print(msg)
+    sys.exit(0 if ok else 1)
+else:
+    print(json.dumps(backend.hotspot_status(), indent=2))
+PY
+        ;;
+    media)
+        exec python3 - "$APP_DIR" "$ARG" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import backend
+ok, msg = backend.media_action(sys.argv[2])
+print(msg)
+sys.exit(0 if ok else 1)
+PY
+        ;;
+    status)
+        exec python3 - "$APP_DIR" <<'PY'
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import backend
+print(json.dumps(backend.status_json(), indent=2))
+PY
+        ;;
+    *)
+        echo "Usage: phone-car {bar|popup|open [tab]|media <action>|status}" >&2
+        exit 2
+        ;;
+esac

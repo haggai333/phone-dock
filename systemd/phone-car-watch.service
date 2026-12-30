@@ -1,0 +1,14 @@
+[Unit]
+Description=CarPlay Phone Incoming Call Watcher
+After=graphical-session.target bluetooth.target
+
+[Service]
+Type=simple
+Environment=DISPLAY=:0
+Environment=XAUTHORITY=%h/.Xauthority
+ExecStart=%h/.local/bin/phone-car watch
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

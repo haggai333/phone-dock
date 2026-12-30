@@ -1,0 +1,993 @@
+"""Standard Bluetooth backend (BlueZ, AVRCP, OBEX PBAP/MAP, optional oFono/ADB call bridge)."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import tempfile
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+from vcards import (
+    CallEntry,
+    Contact,
+    build_bmessage,
+    parse_bmessage_body,
+    parse_calls,
+    parse_contacts,
+)
+
+CACHE_DIR = Path.home() / ".cache" / "phone-car"
+CONFIG_FILE = Path.home() / ".config" / "phone-car" / "config.json"
+SOCK_PATH = f"/run/user/{os.getuid()}/phone-car.sock"
+CALL_SOCK_PATH = f"/run/user/{os.getuid()}/phone-car-call.sock"
+CALL_STATE_FILE = Path(f"/run/user/{os.getuid()}/phone-car-call.json")
+HOTSPOT_CFG_FILE = CONFIG_FILE.parent / "hotspot.json"
+HOTSPOT_STATE_FILE = Path(f"/run/user/{os.getuid()}/phone-car-hotspot.json")
+HOTSPOT_SSID = "PhoneCar-5G"
+BAR_LABEL_FILE = Path(f"/run/user/{os.getuid()}/phone-car-bar.txt")
+
+_adb_cache: tuple[float, str, bool] = (0.0, "", False)
+
+PHONE_UUIDS = {
+    "0000111f-0000-1000-8000-00805f9b34fb",  # Handsfree Audio Gateway
+    "0000112f-0000-1000-8000-00805f9b34fb",  # PBAP Server
+    "00001132-0000-1000-8000-00805f9b34fb",  # MAP Server
+}
+
+PROFILE_LABELS = {
+    "0000110a-0000-1000-8000-00805f9b34fb": "A2DP",
+    "0000110e-0000-1000-8000-00805f9b34fb": "AVRCP",
+    "0000111f-0000-1000-8000-00805f9b34fb": "HFP",
+    "0000112f-0000-1000-8000-00805f9b34fb": "PBAP",
+    "00001132-0000-1000-8000-00805f9b34fb": "MAP",
+    "00001116-0000-1000-8000-00805f9b34fb": "PAN",
+}
+
+
+@dataclass
+class PhoneDevice:
+    path: str
+    address: str
+    name: str
+    connected: bool
+    battery: int | None = None
+    icon: str = ""
+    profiles: list[str] = field(default_factory=list)
+    media_connected: bool = False
+    media_player_path: str = ""
+    media_status: str = "stopped"
+    track_title: str = ""
+    track_artist: str = ""
+    track_album: str = ""
+    track_duration_ms: int = 0
+    track_position_ms: int = 0
+    pan_connected: bool = False
+
+
+@dataclass
+class SmsMessage:
+    handle: str
+    folder: str
+    sender: str
+    sender_name: str
+    subject: str
+    body: str
+    timestamp: str
+    read: bool = True
+
+
+def load_config() -> dict:
+    try:
+        return json.loads(CONFIG_FILE.read_text())
+    except Exception:
+        return {"allow_adb_calls": False, "adb_serial": "192.168.44.1:5555"}
+
+
+def save_config(cfg: dict) -> None:
+    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG_FILE.write_text(json.dumps(cfg, indent=2))
+
+
+def _ensure_cache() -> None:
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _dbus_mod():
+    import dbus
+
+    return dbus
+
+
+def _get_managed_objects(sys_bus):
+    dbus = _dbus_mod()
+    om = dbus.Interface(
+        sys_bus.get_object("org.bluez", "/"), "org.freedesktop.DBus.ObjectManager"
+    )
+    return om.GetManagedObjects()
+
+
+def _is_phone_props(props: dict) -> bool:
+    icon = str(props.get("Icon", "")).lower()
+    if icon == "phone":
+        return True
+    uuids = {str(u).lower() for u in props.get("UUIDs", [])}
+    return bool(uuids & PHONE_UUIDS)
+
+
+def list_phones(connected_only: bool = False) -> list[PhoneDevice]:
+    """Enumerate paired (or connected) Bluetooth phones from BlueZ."""
+    try:
+        dbus = _dbus_mod()
+        bus = dbus.SystemBus()
+        objs = _get_managed_objects(bus)
+    except Exception:
+        return []
+
+    players: dict[str, tuple[str, dict]] = {}
+    for path, ifaces in objs.items():
+        if "org.bluez.MediaPlayer1" in ifaces:
+            mp = ifaces["org.bluez.MediaPlayer1"]
+            dev_path = str(mp.get("Device", ""))
+            if dev_path:
+                players[dev_path] = (str(path), mp)
+
+    phones: list[PhoneDevice] = []
+    for path, ifaces in objs.items():
+        if "org.bluez.Device1" not in ifaces:
+            continue
+        dev = ifaces["org.bluez.Device1"]
+        if not _is_phone_props(dev):
+            continue
+        connected = bool(dev.get("Connected", False))
+        if connected_only and not connected:
+            continue
+        uuids = {str(u).lower() for u in dev.get("UUIDs", [])}
+        profiles = [label for uid, label in PROFILE_LABELS.items() if uid in uuids]
+        batt_val = None
+        if "org.bluez.Battery1" in ifaces:
+            try:
+                batt_val = int(ifaces["org.bluez.Battery1"]["Percentage"])
+            except Exception:
+                batt_val = None
+
+        mc = ifaces.get("org.bluez.MediaControl1", {})
+        net = ifaces.get("org.bluez.Network1", {})
+        player_path = ""
+        media_status = "stopped"
+        title = artist = album = ""
+        dur = pos = 0
+        if str(path) in players:
+            player_path, mp = players[str(path)]
+            media_status = str(mp.get("Status", "stopped")).lower()
+            pos = int(mp.get("Position", 0) or 0)
+            track = mp.get("Track", {}) or {}
+            title = str(track.get("Title", "") or "")
+            if title == "Not Provided":
+                title = ""
+            artist = str(track.get("Artist", "") or "")
+            album = str(track.get("Album", "") or "")
+            dur = int(track.get("Duration", 0) or 0)
+
+        phones.append(
+            PhoneDevice(
+                path=str(path),
+                address=str(dev.get("Address", "")),
+                name=str(dev.get("Alias") or dev.get("Name") or "Phone"),
+                connected=connected,
+                battery=batt_val,
+                icon=str(dev.get("Icon", "")),
+                profiles=profiles,
+                media_connected=bool(mc.get("Connected", False)),
+                media_player_path=player_path,
+                media_status=media_status,
+                track_title=title,
+                track_artist=artist,
+                track_album=album,
+                track_duration_ms=dur,
+                track_position_ms=pos,
+                pan_connected=bool(net.get("Connected", False)),
+            )
+        )
+    phones.sort(key=lambda d: (not d.connected, d.name.lower()))
+    return phones
+
+
+def active_phone() -> PhoneDevice | None:
+    phones = list_phones(connected_only=True)
+    return phones[0] if phones else None
+
+
+def media_action(action: str, device_path: str | None = None) -> tuple[bool, str]:
+    """Send AVRCP control (play, pause, playpause, next, previous, stop)."""
+    try:
+        dbus = _dbus_mod()
+        bus = dbus.SystemBus()
+        phone = None
+        if device_path:
+            for p in list_phones(connected_only=True):
+                if p.path == device_path:
+                    phone = p
+                    break
+        else:
+            phone = active_phone()
+        if not phone:
+            return False, "No phone connected"
+        if not phone.media_player_path:
+            return False, "No active AVRCP media player"
+        mp = dbus.Interface(
+            bus.get_object("org.bluez", phone.media_player_path),
+            "org.bluez.MediaPlayer1",
+        )
+        act = action.lower()
+        if act == "playpause":
+            if phone.media_status == "playing":
+                mp.Pause()
+            else:
+                mp.Play()
+        elif act == "play":
+            mp.Play()
+        elif act == "pause":
+            mp.Pause()
+        elif act == "next":
+            mp.Next()
+        elif act == "previous":
+            mp.Previous()
+        elif act == "stop":
+            mp.Stop()
+        else:
+            return False, f"Unknown media action: {action}"
+        return True, "ok"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def device_connect(device_path: str, connect: bool = True) -> tuple[bool, str]:
+    try:
+        dbus = _dbus_mod()
+        bus = dbus.SystemBus()
+        dev = dbus.Interface(
+            bus.get_object("org.bluez", device_path), "org.bluez.Device1"
+        )
+        if connect:
+            dev.Connect(timeout=12)
+        else:
+            dev.Disconnect(timeout=6)
+        return True, "Connected" if connect else "Disconnected"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def reconnect_audio_profile(device_path: str) -> tuple[bool, str]:
+    """Reconnect A2DP Audio Source profile (0000110a) on the phone."""
+    try:
+        dbus = _dbus_mod()
+        bus = dbus.SystemBus()
+        dev = dbus.Interface(
+            bus.get_object("org.bluez", device_path), "org.bluez.Device1"
+        )
+        dev.ConnectProfile("0000110a-0000-1000-8000-00805f9b34fb", timeout=10)
+        return True, "Audio profile connected"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def get_volume() -> int:
+    """Return default sink volume clamped 0..100."""
+    try:
+        out = subprocess.run(
+            ["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+        ).stdout
+        m = re.search(r"Volume:\s*([0-9.]+)", out)
+        if m:
+            return max(0, min(100, int(round(float(m.group(1)) * 100))))
+    except Exception:
+        pass
+    return 40
+
+
+def set_volume(pct: int) -> None:
+    """Set default sink volume safely clamped 0..100%."""
+    clamped = max(0, min(100, int(pct)))
+    try:
+        subprocess.run(
+            ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{clamped / 100.0:.2f}"],
+            capture_output=True,
+            timeout=1.5,
+        )
+    except Exception:
+        pass
+
+
+def _wait_obex_transfer(bus, tr_path: str, out_file: Path, timeout_s: float = 20.0) -> bool:
+    dbus = _dbus_mod()
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            tp = dbus.Interface(
+                bus.get_object("org.bluez.obex", tr_path),
+                "org.freedesktop.DBus.Properties",
+            )
+            st = str(tp.Get("org.bluez.obex.Transfer1", "Status"))
+            if st == "complete":
+                return True
+            if st == "error":
+                return False
+        except Exception:
+            if out_file.exists() and out_file.stat().st_size > 0:
+                return True
+            return False
+        time.sleep(0.12)
+    return out_file.exists() and out_file.stat().st_size > 0
+
+
+def sync_pbap(
+    address: str,
+    kind: str = "pb",
+    max_count: int = 300,
+    timeout_s: float = 18.0,
+) -> tuple[bool, str, str]:
+    """Pull vCard data ('pb' contacts or 'cch' call history) over standard OBEX PBAP."""
+    _ensure_cache()
+    cache_file = CACHE_DIR / ("contacts.vcf" if kind == "pb" else "calls.vcf")
+    tmp_file = CACHE_DIR / f".{kind}.tmp.vcf"
+    if tmp_file.exists():
+        tmp_file.unlink()
+    sess = None
+    client = None
+    try:
+        dbus = _dbus_mod()
+        bus = dbus.SessionBus()
+        client = dbus.Interface(
+            bus.get_object("org.bluez.obex", "/org/bluez/obex"),
+            "org.bluez.obex.Client1",
+        )
+        sess = client.CreateSession(address, {"Target": "pbap"}, timeout=8)
+        pb = dbus.Interface(
+            bus.get_object("org.bluez.obex", sess),
+            "org.bluez.obex.PhonebookAccess1",
+        )
+        pb.Select("int", kind, timeout=8)
+        opts = {"Format": "vcard30"}
+        if max_count > 0:
+            opts["MaxListCount"] = dbus.UInt16(min(max_count, 1000))
+        tr_path, _ = pb.PullAll(str(tmp_file), opts, timeout=10)
+        ok = _wait_obex_transfer(bus, str(tr_path), tmp_file, timeout_s=timeout_s)
+        if not ok or not tmp_file.exists() or tmp_file.stat().st_size == 0:
+            return (
+                False,
+                "Waiting for phone permission (tap Allow for Contacts/Call history on your phone).",
+                str(cache_file),
+            )
+        tmp_file.replace(cache_file)
+        return True, "Synced over Bluetooth PBAP", str(cache_file)
+    except Exception as exc:
+        msg = str(exc)
+        if "NoReply" in msg or "Timeout" in msg:
+            msg = "Phone didn't reply in time — unlock it and allow Bluetooth Contacts access."
+        return False, msg, str(cache_file)
+    finally:
+        if sess and client:
+            try:
+                client.RemoveSession(sess)
+            except Exception:
+                pass
+
+
+def load_cached_contacts() -> list[Contact]:
+    f = CACHE_DIR / "contacts.vcf"
+    if not f.exists():
+        return []
+    try:
+        return parse_contacts(f.read_text("utf-8", "replace"))
+    except Exception:
+        return []
+
+
+def load_cached_calls() -> list[CallEntry]:
+    f = CACHE_DIR / "calls.vcf"
+    if not f.exists():
+        return []
+    try:
+        return parse_calls(f.read_text("utf-8", "replace"))
+    except Exception:
+        return []
+
+
+def load_cached_messages() -> list[SmsMessage]:
+    f = CACHE_DIR / "messages.json"
+    if not f.exists():
+        return []
+    try:
+        raw = json.loads(f.read_text("utf-8"))
+        return [SmsMessage(**item) for item in raw]
+    except Exception:
+        return []
+
+
+def _format_map_ts(raw: str) -> str:
+    m = re.match(r"(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})", raw or "")
+    if not m:
+        return raw or ""
+    y, mo, d, h, mi = m.groups()
+    return f"{y}-{mo}-{d} {h}:{mi}"
+
+
+def sync_map_messages(
+    address: str, folder: str = "inbox", max_count: int = 25
+) -> tuple[bool, str, list[SmsMessage]]:
+    """List & fetch SMS messages over standard OBEX MAP (non-blocking thread caller expected)."""
+    _ensure_cache()
+    cache_file = CACHE_DIR / "messages.json"
+    sess = None
+    client = None
+    try:
+        dbus = _dbus_mod()
+        bus = dbus.SessionBus()
+        client = dbus.Interface(
+            bus.get_object("org.bluez.obex", "/org/bluez/obex"),
+            "org.bluez.obex.Client1",
+        )
+        sess = client.CreateSession(address, {"Target": "map"}, timeout=6)
+        ma = dbus.Interface(
+            bus.get_object("org.bluez.obex", sess),
+            "org.bluez.obex.MessageAccess1",
+        )
+        ma.SetFolder("telecom", timeout=5)
+        ma.SetFolder("msg", timeout=5)
+        listing = ma.ListMessages(
+            folder,
+            {
+                "MaxListCount": dbus.UInt16(max_count),
+                "SubjectLength": dbus.Byte(120),
+            },
+            timeout=10,
+        )
+        msgs: list[SmsMessage] = []
+        for obj_path, meta in listing.items():
+            handle = str(obj_path).rsplit("/", 1)[-1]
+            sender = str(meta.get("SenderAddress", "") or meta.get("Sender", "") or "")
+            sender_name = str(meta.get("Sender", "") or sender)
+            subject = str(meta.get("Subject", "") or "")
+            ts = _format_map_ts(str(meta.get("Timestamp", "") or ""))
+            read = bool(meta.get("Read", True))
+            body = subject
+            try:
+                msg_if = dbus.Interface(
+                    bus.get_object("org.bluez.obex", obj_path),
+                    "org.bluez.obex.Message1",
+                )
+                with tempfile.NamedTemporaryFile(delete=False) as tf:
+                    tmp_path = Path(tf.name)
+                tr_path, _ = msg_if.Get(str(tmp_path), True, timeout=5)
+                if _wait_obex_transfer(bus, str(tr_path), tmp_path, timeout_s=4.0):
+                    raw_bm = tmp_path.read_text("utf-8", "replace")
+                    extracted = parse_bmessage_body(raw_bm)
+                    if extracted:
+                        body = extracted
+                tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+            msgs.append(
+                SmsMessage(
+                    handle=handle,
+                    folder=folder,
+                    sender=sender,
+                    sender_name=sender_name,
+                    subject=subject,
+                    body=body,
+                    timestamp=ts,
+                    read=read,
+                )
+            )
+        msgs.sort(key=lambda m: m.timestamp, reverse=True)
+        cache_file.write_text(json.dumps([asdict(m) for m in msgs], indent=2))
+        return True, f"Synced {len(msgs)} messages over Bluetooth MAP", msgs
+    except Exception as exc:
+        msg = str(exc)
+        if "NoReply" in msg or "Timeout" in msg:
+            msg = (
+                "MAP timed out — check your phone for a Bluetooth 'Message access' prompt "
+                "(Android sometimes needs screen unlock once)."
+            )
+        return False, msg, load_cached_messages()
+    finally:
+        if sess and client:
+            try:
+                client.RemoveSession(sess)
+            except Exception:
+                pass
+
+
+def send_sms_map(address: str, recipient: str, text: str) -> tuple[bool, str]:
+    """Send an SMS over standard Bluetooth OBEX MAP PushMessage."""
+    sess = None
+    client = None
+    tmp_path: Path | None = None
+    try:
+        dbus = _dbus_mod()
+        bus = dbus.SessionBus()
+        client = dbus.Interface(
+            bus.get_object("org.bluez.obex", "/org/bluez/obex"),
+            "org.bluez.obex.Client1",
+        )
+        sess = client.CreateSession(address, {"Target": "map"}, timeout=6)
+        ma = dbus.Interface(
+            bus.get_object("org.bluez.obex", sess),
+            "org.bluez.obex.MessageAccess1",
+        )
+        ma.SetFolder("telecom", timeout=5)
+        ma.SetFolder("msg", timeout=5)
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".bmsg", delete=False, encoding="utf-8"
+        ) as tf:
+            tf.write(build_bmessage(recipient, text))
+            tmp_path = Path(tf.name)
+        ma.PushMessage(str(tmp_path), "outbox", {}, timeout=12)
+        return True, "Message queued via Bluetooth MAP"
+    except Exception as exc:
+        return False, f"MAP send failed: {exc}"
+    finally:
+        if tmp_path:
+            tmp_path.unlink(missing_ok=True)
+        if sess and client:
+            try:
+                client.RemoveSession(sess)
+            except Exception:
+                pass
+
+
+# ---- Call control (oFono HFP first, optional user-enabled ADB bridge) ----
+
+def call_backend_info() -> tuple[str, str]:
+    """Return (mode_id, human_label) for call dialing."""
+    try:
+        dbus = _dbus_mod()
+        bus = dbus.SystemBus()
+        if bus.name_has_owner("org.ofono"):
+            return "ofono", "Bluetooth HFP (oFono)"
+    except Exception:
+        pass
+    cfg = load_config()
+    if cfg.get("allow_adb_calls"):
+        if adb_available(cfg.get("adb_serial", "192.168.44.1:5555")):
+            return "adb", "ADB Bridge (optional)"
+        return "adb_offline", "ADB Bridge (offline)"
+    return "none", "Audio via HFP · install oFono or enable ADB bridge to dial"
+
+
+def adb_available(serial: str = "192.168.44.1:5555") -> bool:
+    global _adb_cache
+    now = time.monotonic()
+    ts, cached_serial, cached_val = _adb_cache
+    if cached_serial == serial and (now - ts) < 6.0:
+        return cached_val
+    try:
+        out = subprocess.run(
+            ["adb", "devices"], capture_output=True, text=True, timeout=1.5
+        ).stdout
+        ok = f"{serial}\tdevice" in out
+    except Exception:
+        ok = False
+    _adb_cache = (now, serial, ok)
+    return ok
+
+
+def place_call(number: str) -> tuple[bool, str]:
+    clean = re.sub(r"[^\d+*#]", "", number.strip())
+    if not clean:
+        return False, "Enter a phone number first"
+    mode, _ = call_backend_info()
+    if mode == "ofono":
+        try:
+            dbus = _dbus_mod()
+            bus = dbus.SystemBus()
+            mgr = dbus.Interface(bus.get_object("org.ofono", "/"), "org.ofono.Manager")
+            modems = mgr.GetModems()
+            if not modems:
+                return False, "No Bluetooth HFP modem registered in oFono"
+            vcm = dbus.Interface(
+                bus.get_object("org.ofono", modems[0][0]), "org.ofono.VoiceCallManager"
+            )
+            vcm.Dial(clean, "default", timeout=8)
+            return True, f"Dialing {clean} over Bluetooth HFP"
+        except Exception as exc:
+            return False, str(exc)
+    if mode == "adb":
+        serial = load_config().get("adb_serial", "192.168.44.1:5555")
+        try:
+            res = subprocess.run(
+                [
+                    "adb",
+                    "-s",
+                    serial,
+                    "shell",
+                    "am",
+                    "start",
+                    "-a",
+                    "android.intent.action.CALL",
+                    "-d",
+                    f"tel:{clean}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=4,
+            )
+            if res.returncode == 0:
+                return True, f"Dialing {clean} (audio routes to BT HFP)"
+            return False, res.stderr.strip() or "ADB dial failed"
+        except Exception as exc:
+            return False, str(exc)
+    return (
+        False,
+        "Direct HFP dialing needs oFono on Linux (PipeWire handles call audio only). "
+        "Enable the optional ADB call bridge in the Device tab to dial from the dashboard.",
+    )
+
+
+def lookup_contact_name(number: str) -> str:
+    """Resolve a phone number to a contact name using cached PBAP contacts."""
+    digits = re.sub(r"\D", "", number or "")
+    if not digits:
+        return ""
+    tail = digits[-9:] if len(digits) >= 9 else digits
+    for c in load_cached_contacts():
+        for ph in c.phones:
+            pd = re.sub(r"\D", "", ph)
+            if not pd:
+                continue
+            if pd == digits or (len(tail) >= 7 and pd.endswith(tail)):
+                return c.name
+    return ""
+
+
+def get_call_state() -> dict:
+    """Return current call state: idle|ringing|active, number, resolved name, source."""
+    # 1) Prefer standard Bluetooth oFono if available
+    try:
+        dbus = _dbus_mod()
+        bus = dbus.SystemBus()
+        if bus.name_has_owner("org.ofono"):
+            mgr = dbus.Interface(bus.get_object("org.ofono", "/"), "org.ofono.Manager")
+            modems = mgr.GetModems()
+            if modems:
+                vcm = dbus.Interface(
+                    bus.get_object("org.ofono", modems[0][0]),
+                    "org.ofono.VoiceCallManager",
+                )
+                for _path, props in vcm.GetCalls():
+                    st = str(props.get("State", "")).lower()
+                    num = str(props.get("LineIdentification", "") or "")
+                    if st in ("incoming", "waiting"):
+                        return {
+                            "state": "ringing",
+                            "number": num,
+                            "name": lookup_contact_name(num),
+                            "source": "ofono",
+                        }
+                    if st in ("active", "dialing", "alerting"):
+                        return {
+                            "state": "active",
+                            "number": num,
+                            "name": lookup_contact_name(num),
+                            "source": "ofono",
+                        }
+            return {"state": "idle", "number": "", "name": "", "source": "ofono"}
+    except Exception:
+        pass
+
+    # 2) Optional ADB bridge over Bluetooth PAN (fast, gives exact caller ID)
+    cfg = load_config()
+    if cfg.get("allow_adb_calls"):
+        serial = cfg.get("adb_serial", "192.168.44.1:5555")
+        try:
+            res = subprocess.run(
+                [
+                    "adb",
+                    "-s",
+                    serial,
+                    "shell",
+                    "dumpsys telephony.registry | grep -E 'mCallState=|mCallIncomingNumber='",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+            )
+            if res.returncode == 0 and res.stdout:
+                states = [int(x) for x in re.findall(r"mCallState=(\d+)", res.stdout)]
+                nums = [
+                    x.strip()
+                    for x in re.findall(r"mCallIncomingNumber=([^\n\r]*)", res.stdout)
+                    if x.strip()
+                ]
+                best = 0
+                if 1 in states:
+                    best = 1
+                elif 2 in states:
+                    best = 2
+                num = nums[0] if nums else ""
+                if best == 1:
+                    return {
+                        "state": "ringing",
+                        "number": num,
+                        "name": lookup_contact_name(num),
+                        "source": "adb",
+                    }
+                if best == 2:
+                    return {
+                        "state": "active",
+                        "number": num,
+                        "name": lookup_contact_name(num),
+                        "source": "adb",
+                    }
+                return {"state": "idle", "number": "", "name": "", "source": "adb"}
+        except Exception:
+            pass
+
+    return {"state": "idle", "number": "", "name": "", "source": "none"}
+
+
+def write_call_state_file(state: dict) -> None:
+    try:
+        CALL_STATE_FILE.write_text(json.dumps(state))
+    except Exception:
+        pass
+
+
+def read_call_state_file() -> dict:
+    try:
+        if CALL_STATE_FILE.exists():
+            return json.loads(CALL_STATE_FILE.read_text())
+    except Exception:
+        pass
+    return {"state": "idle", "number": "", "name": "", "source": "none"}
+
+
+def answer_call() -> tuple[bool, str]:
+    mode, _ = call_backend_info()
+    if mode == "ofono":
+        try:
+            dbus = _dbus_mod()
+            bus = dbus.SystemBus()
+            mgr = dbus.Interface(bus.get_object("org.ofono", "/"), "org.ofono.Manager")
+            modems = mgr.GetModems()
+            vcm = dbus.Interface(
+                bus.get_object("org.ofono", modems[0][0]), "org.ofono.VoiceCallManager"
+            )
+            calls = vcm.GetCalls()
+            for path, props in calls:
+                if str(props.get("State", "")) in ("incoming", "waiting"):
+                    vc = dbus.Interface(
+                        bus.get_object("org.ofono", path), "org.ofono.VoiceCall"
+                    )
+                    vc.Answer()
+                    return True, "Call answered"
+            return False, "No incoming call"
+        except Exception as exc:
+            return False, str(exc)
+    if mode == "adb":
+        serial = load_config().get("adb_serial", "192.168.44.1:5555")
+        subprocess.run(
+            ["adb", "-s", serial, "shell", "input", "keyevent", "KEYCODE_CALL"],
+            capture_output=True,
+            timeout=3,
+        )
+        return True, "Sent answer signal"
+    return False, "No call-control backend active (see Device tab)"
+
+
+def hangup_call() -> tuple[bool, str]:
+    mode, _ = call_backend_info()
+    if mode == "ofono":
+        try:
+            dbus = _dbus_mod()
+            bus = dbus.SystemBus()
+            mgr = dbus.Interface(bus.get_object("org.ofono", "/"), "org.ofono.Manager")
+            modems = mgr.GetModems()
+            vcm = dbus.Interface(
+                bus.get_object("org.ofono", modems[0][0]), "org.ofono.VoiceCallManager"
+            )
+            vcm.HangupAll()
+            return True, "Hung up"
+        except Exception as exc:
+            return False, str(exc)
+    if mode == "adb":
+        serial = load_config().get("adb_serial", "192.168.44.1:5555")
+        subprocess.run(
+            ["adb", "-s", serial, "shell", "input", "keyevent", "KEYCODE_ENDCALL"],
+            capture_output=True,
+            timeout=3,
+        )
+        # Immediately verify & publish updated state so UI/bar react fast
+        for _ in range(3):
+            time.sleep(0.18)
+            st = get_call_state()
+            write_call_state_file(st)
+            if st.get("state") == "idle":
+                return True, "Call ended"
+        return True, "Hangup sent (waiting for phone status)"
+    return False, "No call-control backend active (see Device tab)"
+
+
+# ---- Opt-in 5 GHz Hotspot for jitter-free scrcpy (no PIN needed) ----
+
+def _hotspot_passphrase() -> str:
+    import secrets
+    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    if HOTSPOT_CFG_FILE.exists():
+        try:
+            data = json.loads(HOTSPOT_CFG_FILE.read_text())
+            pw = str(data.get("passphrase", ""))
+            if len(pw) >= 12:
+                return pw
+        except Exception:
+            pass
+    pw = secrets.token_urlsafe(12)
+    HOTSPOT_CFG_FILE.write_text(json.dumps({"ssid": HOTSPOT_SSID, "passphrase": pw}, indent=2))
+    os.chmod(HOTSPOT_CFG_FILE, 0o600)
+    return pw
+
+
+def _current_wifi_conn() -> str:
+    try:
+        out = subprocess.run(
+            ["nmcli", "-t", "-f", "TYPE,NAME", "connection", "show", "--active"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        ).stdout
+        for line in out.splitlines():
+            if line.startswith("802-11-wireless:"):
+                return line.split(":", 1)[1].strip()
+    except Exception:
+        pass
+    return ""
+
+
+def hotspot_status() -> dict:
+    try:
+        if HOTSPOT_STATE_FILE.exists():
+            data = json.loads(HOTSPOT_STATE_FILE.read_text())
+            if data.get("active"):
+                return data
+    except Exception:
+        pass
+    return {"active": False, "serial": "", "prev_wifi": ""}
+
+
+def _write_hotspot_state(data: dict) -> None:
+    try:
+        HOTSPOT_STATE_FILE.write_text(json.dumps(data))
+    except Exception:
+        pass
+
+
+def hotspot_enable() -> tuple[bool, str]:
+    """Start 5 GHz SoftAP on the phone via ADB (no unlock/PIN) and connect laptop Wi-Fi."""
+    bt_serial = load_config().get("adb_serial", "192.168.44.1:5555")
+    if not adb_available(bt_serial):
+        return False, "Bluetooth ADB link not reachable — keep phone BT tethering on first."
+
+    prev_wifi = _current_wifi_conn()
+    if prev_wifi == HOTSPOT_SSID:
+        prev_wifi = hotspot_status().get("prev_wifi", "")
+    pw = _hotspot_passphrase()
+
+    # Try 5 GHz first (zero 2.4 GHz Bluetooth audio interference); fallback to 2.4 GHz
+    started = False
+    band_used = "5 GHz"
+    for band, label in [("-b 5", "5 GHz"), ("-b 2", "2.4 GHz")]:
+        res = subprocess.run(
+            [
+                "adb",
+                "-s",
+                bt_serial,
+                "shell",
+                f"cmd wifi start-softap {HOTSPOT_SSID} wpa2 {pw} {band}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+        if res.returncode == 0 and "fail" not in (res.stdout + res.stderr).lower():
+            started = True
+            band_used = label
+            break
+    if not started:
+        return False, "Phone refused to start SoftAP (start-softap failed)."
+
+    # Connect laptop Wi-Fi to the new hotspot (retry while AP initializes)
+    connected = False
+    for _ in range(4):
+        time.sleep(1.5)
+        subprocess.run(["nmcli", "dev", "wifi", "rescan"], capture_output=True, timeout=4)
+        c = subprocess.run(
+            ["nmcli", "dev", "wifi", "connect", HOTSPOT_SSID, "password", pw],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if c.returncode == 0:
+            connected = True
+            break
+    if not connected:
+        subprocess.run(["adb", "-s", bt_serial, "shell", "cmd wifi stop-softap"], capture_output=True, timeout=5)
+        return False, "Hotspot started, but laptop failed to join PhoneCar-5G."
+
+    # Find phone gateway IP on the Wi-Fi interface
+    gw = ""
+    try:
+        rt = subprocess.run(["ip", "route", "show", "dev", "wlp4s0"], capture_output=True, text=True, timeout=2).stdout
+        m = re.search(r"default via (\d+\.\d+\.\d+\.\d+)", rt)
+        if m:
+            gw = m.group(1)
+    except Exception:
+        pass
+    if not gw:
+        gw = "192.168.43.1"
+
+    wifi_serial = f"{gw}:5555"
+    subprocess.run(["adb", "connect", wifi_serial], capture_output=True, text=True, timeout=5)
+    _write_hotspot_state(
+        {"active": True, "serial": wifi_serial, "prev_wifi": prev_wifi, "band": band_used}
+    )
+    return True, f"Hotspot active ({band_used}) — scrcpy now uses {wifi_serial} with no BT jitter!"
+
+
+def hotspot_disable() -> tuple[bool, str]:
+    """Stop phone SoftAP and switch laptop Wi-Fi back to its previous network."""
+    st = hotspot_status()
+    prev_wifi = st.get("prev_wifi", "")
+    wifi_serial = st.get("serial", "")
+    bt_serial = load_config().get("adb_serial", "192.168.44.1:5555")
+
+    # Stop SoftAP via whichever ADB link is reachable
+    for ser in [wifi_serial, bt_serial]:
+        if ser:
+            subprocess.run(
+                ["adb", "-s", ser, "shell", "cmd wifi stop-softap"],
+                capture_output=True,
+                timeout=4,
+            )
+    if wifi_serial:
+        subprocess.run(["adb", "disconnect", wifi_serial], capture_output=True, timeout=3)
+
+    if prev_wifi and prev_wifi != HOTSPOT_SSID:
+        subprocess.run(
+            ["nmcli", "connection", "up", "id", prev_wifi],
+            capture_output=True,
+            timeout=12,
+        )
+    _write_hotspot_state({"active": False, "serial": "", "prev_wifi": ""})
+    msg = f"Hotspot off — back on Bluetooth" + (f" & Wi-Fi ({prev_wifi})" if prev_wifi else "")
+    return True, msg
+
+
+def launch_scrcpy() -> tuple[bool, str]:
+    scrcpy_bin = Path.home() / ".local" / "bin" / "scrcpy"
+    cmd = [str(scrcpy_bin)] if scrcpy_bin.exists() else ["scrcpy"]
+    try:
+        subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return True, "Launching screen mirror..."
+    except Exception as exc:
+        return False, str(exc)
+
+
+def status_json() -> dict:
+    p = active_phone()
+    mode, label = call_backend_info()
+    return {
+        "connected": p is not None,
+        "phone": asdict(p) if p else None,
+        "call_backend": {"mode": mode, "label": label},
+    }

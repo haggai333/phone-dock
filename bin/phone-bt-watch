@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Watch for the phone over Bluetooth and bring up PAN + ADB automatically.
+MAC="B0:C2:C7:D7:B5:27"
+PHONE_IP="192.168.44.1"
+LOG="/tmp/opencode/phone-bt-watch.log"
+WAS_UP=0
+TICK=0
+LAST_STATUS=""
+
+adb_bt_ready() { adb devices 2>/dev/null | grep -qE "^${PHONE_IP}:5555[[:space:]]+device"; }
+bt_connected() { bluetoothctl info "$MAC" 2>/dev/null | grep -q "Connected: yes"; }
+
+report_result() {
+  local status
+  if adb_bt_ready; then
+    status="ready"
+  elif ping -c1 -W1 "$PHONE_IP" >/dev/null 2>&1; then
+    status="pan"
+  else
+    status="tether-off"
+  fi
+  [ "$status" = "$LAST_STATUS" ] && return
+  LAST_STATUS="$status"
+  case "$status" in
+    ready)
+      notify-send "Phone connected over Bluetooth" "PAN + ADB ready (192.168.44.1)" 2>/dev/null || true
+      ;;
+    pan)
+      notify-send "Phone connected over Bluetooth" "PAN ready; ADB not connected (plug USB once or accept debugging prompt)" 2>/dev/null || true
+      ;;
+    tether-off)
+      notify-send -u critical "Phone Bluetooth connected, tethering is OFF" "Enable Settings > Hotspot & tethering > Bluetooth tethering on the phone (or unlock it with USB plugged in)" 2>/dev/null || true
+      ;;
+  esac
+}
+
+bring_up() {
+  "$HOME/.local/bin/phone-bt-connect" >> "$LOG" 2>&1
+  report_result
+}
+
+while true; do
+  if bt_connected; then
+    if [ "$WAS_UP" = 0 ]; then
+      WAS_UP=1
+      TICK=0
+      bring_up
+    else
+      TICK=$((TICK + 1))
+      # periodically re-ensure PAN/ADB if something dropped
+      if [ $((TICK % 6)) -eq 0 ]; then
+        bring_up
+      fi
+    fi
+    sleep 5
+  else
+    if [ "$WAS_UP" = 1 ]; then
+      adb disconnect "${PHONE_IP}:5555" >/dev/null 2>&1 || true
+      WAS_UP=0
+      TICK=0
+      LAST_STATUS=""
+    fi
+    # try to initiate connection to the paired phone (phone only needs Bluetooth on)
+    timeout 8 bluetoothctl connect "$MAC" >/dev/null 2>&1 || true
+    if bt_connected; then
+      WAS_UP=1
+      TICK=0
+      bring_up
+      sleep 5
+    else
+      sleep 10
+    fi
+  fi
+done

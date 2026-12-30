@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# Bring up the phone's Bluetooth PAN link and ADB over that link.
+MAC="B0:C2:C7:D7:B5:27"
+PAN_CON="phone-pan"
+PHONE_IP="192.168.44.1"
+USB_SERIAL="ZY22K6DN3F"
+HELPER="$HOME/.local/bin/phone-bt-enable-tether"
+log() { echo "[$(date +%H:%M:%S)] $*"; }
+
+pan_has_ip() { ip -4 addr show 2>/dev/null | grep -q 'inet 192\.168\.44\.'; }
+pan_ok() { ping -c1 -W1 "$PHONE_IP" >/dev/null 2>&1; }
+usb_ready() { timeout 5 adb devices 2>/dev/null | grep -qE "^${USB_SERIAL}[[:space:]]+device"; }
+adb_bt_state() { timeout 5 adb devices 2>/dev/null | awk -v d="${PHONE_IP}:5555" '$1==d{print $2; exit}'; }
+adb_bt_ready() { [ "$(adb_bt_state)" = "device" ]; }
+
+restart_adb_server() {
+  timeout 3 adb kill-server >/dev/null 2>&1 || true
+  sleep 0.5
+  if pgrep -f '^adb -L tcp:5037 fork-server server' >/dev/null 2>&1; then
+    pkill -TERM -f '^adb -L tcp:5037 fork-server server' >/dev/null 2>&1 || true
+    sleep 0.5
+    pgrep -f '^adb -L tcp:5037 fork-server server' >/dev/null 2>&1 && \
+      pkill -KILL -f '^adb -L tcp:5037 fork-server server' >/dev/null 2>&1 || true
+    sleep 0.5
+  fi
+  timeout 8 adb start-server >/dev/null 2>&1 || true
+  sleep 0.5
+  log "restarted adb server"
+}
+
+# 1. Bluetooth ACL link (connect if not already connected)
+if ! bluetoothctl info "$MAC" 2>/dev/null | grep -q "Connected: yes"; then
+  timeout 10 bluetoothctl connect "$MAC" >/dev/null 2>&1 || true
+  sleep 1
+fi
+if ! bluetoothctl info "$MAC" 2>/dev/null | grep -q "Connected: yes"; then
+  log "bluetooth: phone not connected"
+  exit 1
+fi
+
+# 2. Bluetooth PAN (NetworkManager)
+if ! pan_ok; then
+  # If the phone is on USB ADB and its tethering toggle is off, turn it on
+  # right away (the phone needs ~30s to bring the NAP interface up).
+  if usb_ready; then
+    TETHER=$(timeout 5 adb -s "$USB_SERIAL" shell 'dumpsys bluetooth_manager 2>/dev/null | grep -m1 "mTetherOn:"' 2>/dev/null | tr -d '\r')
+    if echo "$TETHER" | grep -q 'mTetherOn: false'; then
+      if "$HELPER"; then
+        for _ in $(seq 1 35); do
+          pan_ok && break
+          sleep 1
+        done
+      fi
+    fi
+  fi
+fi
+
+if ! pan_ok; then
+  if ! pan_has_ip; then
+    timeout 12 nmcli connection up "$PAN_CON" >/dev/null 2>&1 || true
+  fi
+  for _ in $(seq 1 12); do
+    pan_ok && break
+    sleep 0.75
+  done
+fi
+
+if ! pan_ok; then
+  if pan_has_ip; then
+    log "PAN has an IP but phone $PHONE_IP is unreachable (is Bluetooth tethering on? Settings > Hotspot & tethering)"
+  else
+    log "PAN not established (phone Bluetooth tethering is off, or phone out of range; enable Settings > Hotspot & tethering > Bluetooth tethering)"
+  fi
+  exit 2
+fi
+
+# 3. ADB over PAN
+STATE="$(adb_bt_state)"
+if [ "$STATE" != "device" ]; then
+  if [ "$STATE" = "offline" ]; then
+    timeout 4 adb disconnect "${PHONE_IP}:5555" >/dev/null 2>&1 || true
+    sleep 0.5
+    [ "$(adb_bt_state)" = "offline" ] && restart_adb_server
+  fi
+  timeout 6 adb connect "${PHONE_IP}:5555" >/dev/null 2>&1 || true
+  sleep 1
+fi
+
+if ! adb_bt_ready && usb_ready; then
+  # If USB adb is available, (re)enable tcpip mode once
+  timeout 5 adb -s "$USB_SERIAL" tcpip 5555 >/dev/null 2>&1 || true
+  sleep 2
+  timeout 6 adb connect "${PHONE_IP}:5555" >/dev/null 2>&1 || true
+  sleep 1
+fi
+
+# Last resort: stale/hung local adb server after a link flap
+if ! adb_bt_ready; then
+  restart_adb_server
+  timeout 6 adb connect "${PHONE_IP}:5555" >/dev/null 2>&1 || true
+  sleep 1
+fi
+
+if adb_bt_ready; then
+  log "ready: bluetooth PAN=${PHONE_IP} adb=${PHONE_IP}:5555"
+  exit 0
+else
+  log "PAN ready ($PHONE_IP) but adb not connected (phone rebooted? plug USB once to enable adb tcpip 5555, or accept debugging prompt)"
+  exit 3
+fi
